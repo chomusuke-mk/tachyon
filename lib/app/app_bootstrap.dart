@@ -53,9 +53,7 @@ abstract final class AppBootstrap {
       'logLevel=${AppLogger.minLevel.label}, '
       'envTachyonLogLevel="${AppLogger.envLogLevel}")',
     );
-    await MiniaudioPlayer.ensureInitialized(
-      rootIsolateToken: kIsWeb ? null : ServicesBinding.rootIsolateToken as RootIsolateToken?,
-    );
+    await MiniaudioPlayer.ensureInitialized();
     _log.d('MiniaudioPlayer engine initialized');
     PaintingBinding.instance.imageCache.maximumSize =
         AppMemoryCoordinator.activeImageCacheMaxSize;
