@@ -5,6 +5,7 @@ import 'package:audio_service/audio_service.dart' as as_lib;
 import 'package:dbus/dbus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:tachyon/core/logging/app_logger.dart';
+import 'package:tachyon/core/playback/bridges/linux_mpris_artwork_io.dart';
 import 'package:tachyon/core/playback/playback_controller.dart';
 import 'package:tachyon/core/playback/tachyon_audio_handler.dart';
 
@@ -30,6 +31,7 @@ class LinuxMprisBridge {
   /// Optional callback invoked when an MPRIS client invokes `Raise`.
   final VoidCallback? onRaiseRequested;
 
+  final LinuxMprisArtwork _artworkCache = LinuxMprisArtwork();
   DBusClient? _client;
   TachyonMprisObject? _mprisObject;
   StreamSubscription? _mediaItemSub;
@@ -127,6 +129,66 @@ class LinuxMprisBridge {
     return liveDuration > Duration.zero ? liveDuration : Duration.zero;
   }
 
+  ({String? rawArtworkUri, Uint8List? artworkBytes, String artworkKey})
+  _currentArtworkInput() {
+    final playable =
+        playbackController.currentPlayable ?? playbackController.currentTrack;
+    final displayMeta = playbackController.currentDisplayMetadata;
+    final candidateUri = (displayMeta?.artworkUri ?? playable?.artworkUri)?.trim();
+    final rawUri =
+        (candidateUri != null && candidateUri.isNotEmpty) ? candidateUri : null;
+    final rawBytes = displayMeta?.artworkBytes;
+    final bytes =
+        (rawBytes != null && rawBytes.isNotEmpty) ? rawBytes : null;
+
+    if (rawUri != null) {
+      return (
+        rawArtworkUri: rawUri,
+        artworkBytes: bytes,
+        artworkKey: LinuxMprisArtwork.keyForUri(rawUri),
+      );
+    }
+    if (bytes != null) {
+      return (
+        rawArtworkUri: null,
+        artworkBytes: bytes,
+        artworkKey: LinuxMprisArtwork.keyForBytes(bytes),
+      );
+    }
+    return (rawArtworkUri: null, artworkBytes: null, artworkKey: '');
+  }
+
+  String? _resolveCurrentArtUrlSync() {
+    final input = _currentArtworkInput();
+    if (input.artworkKey.isEmpty) return null;
+    final cached = _artworkCache.getCachedUri(input.artworkKey);
+    if (cached != null) return cached;
+    if (input.rawArtworkUri != null) {
+      return TachyonAudioHandler.resolveArtworkUri(
+        input.rawArtworkUri,
+      )?.toString();
+    }
+    return null;
+  }
+
+  Future<void> _prepareCurrentArtworkIfNeeded() async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final input = _currentArtworkInput();
+      if (input.artworkKey.isEmpty ||
+          _artworkCache.getCachedUri(input.artworkKey) != null) {
+        return;
+      }
+      if (input.rawArtworkUri != null) {
+        await _artworkCache.prepareFromArtworkUri(input.rawArtworkUri!);
+      } else if (input.artworkBytes != null) {
+        await _artworkCache.prepareFromBytes(input.artworkBytes!);
+      }
+      if (_currentArtworkInput().artworkKey == input.artworkKey) {
+        return;
+      }
+    }
+  }
+
   String _computeMetadataSignature() {
     final playable =
         playbackController.currentPlayable ?? playbackController.currentTrack;
@@ -136,10 +198,9 @@ class LinuxMprisBridge {
       final artistNames =
           displayMeta?.subtitle ?? playable.artistNames.join(', ');
       final albumName = displayMeta?.album ?? playable.albumTitle ?? '';
-      final artworkUri =
-          displayMeta?.artworkUri ?? playable.artworkUri ?? '';
+      final artKey = _currentArtworkInput().artworkKey;
       final durationMs = _resolvePlayableDuration(playable).inMilliseconds;
-      return '${playable.id ?? playable.filePath}|$title|$artistNames|$albumName|$durationMs|$artworkUri';
+      return '${playable.id ?? playable.filePath}|$title|$artistNames|$albumName|$durationMs|$artKey';
     }
     final item = handler.mediaItem.value;
     if (item == null) return '';
@@ -160,9 +221,7 @@ class LinuxMprisBridge {
               .where((n) => n.isNotEmpty)
               .toList(growable: false);
       final albumName = displayMeta?.album ?? playable.albumTitle;
-      final artUri = TachyonAudioHandler.resolveArtworkUri(
-        displayMeta?.artworkUri ?? playable.artworkUri,
-      )?.toString();
+      final artUri = _resolveCurrentArtUrlSync();
       final effectiveDuration = _resolvePlayableDuration(playable);
 
       return DBusDict.stringVariant({
@@ -298,13 +357,14 @@ class LinuxMprisBridge {
     if (_isDisposed || _mprisObject == null) return;
 
     final changed = <String, DBusValue>{};
+    var includeMetadata = false;
 
     final currentMetaSig = _computeMetadataSignature();
     if (_pendingMetadataCheck || currentMetaSig != _emittedMetadataSig) {
       _pendingMetadataCheck = false;
       if (currentMetaSig != _emittedMetadataSig) {
         _emittedMetadataSig = currentMetaSig;
-        changed['Metadata'] = metadata;
+        includeMetadata = true;
       }
     }
 
@@ -338,24 +398,41 @@ class LinuxMprisBridge {
       changed['Volume'] = DBusDouble(currentVol);
     }
 
-    if (changed.isEmpty) return;
-    _enqueueEmit(changed);
+    if (changed.isEmpty && !includeMetadata) return;
+    _enqueueEmit(changed, includeMetadata: includeMetadata);
   }
 
-  void _enqueueEmit(Map<String, DBusValue> changedProperties) {
+  void _enqueueEmit(
+    Map<String, DBusValue> changedProperties, {
+    bool includeMetadata = false,
+  }) {
     final obj = _mprisObject;
-    if (_isDisposed || obj == null || changedProperties.isEmpty) return;
+    if (_isDisposed ||
+        obj == null ||
+        (changedProperties.isEmpty && !includeMetadata)) {
+      return;
+    }
     _emittedSignalCount++;
     final prev = _emitLane;
     Future<void> run() async {
       if (_isDisposed || _mprisObject == null) return;
       try {
+        if (includeMetadata) {
+          await _prepareCurrentArtworkIfNeeded();
+          if (_isDisposed || _mprisObject == null) return;
+        }
+        final payload = includeMetadata
+            ? <String, DBusValue>{
+                ...changedProperties,
+                'Metadata': metadata,
+              }
+            : changedProperties;
         _log.vLazy(
-          () => 'Emit PropertiesChanged keys=${changedProperties.keys.toList()}',
+          () => 'Emit PropertiesChanged keys=${payload.keys.toList()}',
         );
         await obj.emitPropertiesChanged(
           'org.mpris.MediaPlayer2.Player',
-          changedProperties: changedProperties,
+          changedProperties: payload,
         );
       } on DBusClosedException catch (e) {
         _log.w('MPRIS D-Bus connection closed during emit: $e');
@@ -447,6 +524,7 @@ class LinuxMprisBridge {
     _syncTimer = null;
     _mediaItemSub?.cancel();
     _playbackStateSub?.cancel();
+    _artworkCache.clearMemoryCache();
 
     final client = _client;
     final mprisObj = _mprisObject;
@@ -723,6 +801,9 @@ class TachyonMprisObject extends DBusObject {
       }
       return DBusMethodErrorResponse.unknownProperty();
     } else if (interface == 'org.mpris.MediaPlayer2.Player') {
+      if (name == 'Metadata') {
+        await bridge._prepareCurrentArtworkIfNeeded();
+      }
       final DBusValue? value = switch (name) {
         'PlaybackStatus' => DBusString(bridge.playbackStatus),
         'LoopStatus' => DBusString(bridge.loopStatus),
@@ -763,6 +844,7 @@ class TachyonMprisObject extends DBusObject {
         'SupportedMimeTypes': DBusArray.string(const []),
       });
     } else if (interface == 'org.mpris.MediaPlayer2.Player') {
+      await bridge._prepareCurrentArtworkIfNeeded();
       return DBusGetAllPropertiesResponse({
         'PlaybackStatus': DBusString(bridge.playbackStatus),
         'LoopStatus': DBusString(bridge.loopStatus),

@@ -123,6 +123,10 @@ class TachyonAudioHandler extends as_lib.BaseAudioHandler
       final artistNames = displayMeta?.subtitle ?? playable.artistNames.join(', ');
       final albumName = displayMeta?.album ?? playable.albumTitle ?? '';
       final artworkUri = displayMeta?.artworkUri ?? playable.artworkUri ?? '';
+      final artBytes = displayMeta?.artworkBytes;
+      final artBytesSig = (artBytes != null && artBytes.isNotEmpty)
+          ? '${identityHashCode(artBytes)}:${artBytes.length}'
+          : '';
       final Duration? effectiveDuration;
       if (playable.isStream) {
         effectiveDuration = null;
@@ -134,7 +138,7 @@ class TachyonAudioHandler extends as_lib.BaseAudioHandler
         effectiveDuration = playable.duration;
       }
       final signature =
-          '${playable.filePath}|$effectiveTitle|$artistNames|$albumName|${effectiveDuration?.inMilliseconds ?? 0}|$artworkUri';
+          '${playable.filePath}|$effectiveTitle|$artistNames|$albumName|${effectiveDuration?.inMilliseconds ?? 0}|$artworkUri|$artBytesSig';
 
       if (signature != _lastEmittedMediaSignature) {
         _lastEmittedMediaSignature = signature;

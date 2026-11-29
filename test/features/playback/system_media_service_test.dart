@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:audio_service/audio_service.dart' as as_lib;
 import 'package:dbus/dbus.dart';
@@ -13,6 +14,7 @@ import 'package:tachyon/core/store/domain/artist.dart';
 import 'package:tachyon/core/store/domain/track.dart';
 import 'package:tachyon/core/playback/domain/playback_state.dart';
 import 'package:tachyon/core/playback/playback_controller.dart';
+import 'package:tachyon/core/playback/bridges/linux_mpris_artwork_io.dart';
 import 'package:tachyon/core/playback/bridges/linux_mpris_bridge.dart';
 import 'package:tachyon/core/playback/tachyon_audio_handler.dart';
 import 'package:tachyon/features/settings/data/settings_repository.dart';
@@ -508,6 +510,259 @@ void main() {
 
       lifecycle.dispose();
       bridge.dispose();
+    });
+  });
+
+  group('LinuxMprisArtwork Square Normalization Tests', () {
+    late Directory mprisArtTempDir;
+
+    setUp(() async {
+      mprisArtTempDir = await Directory.systemTemp.createTemp(
+        'tachyon_mpris_art_test_',
+      );
+      LinuxMprisArtwork.cacheDirectoryOverride = mprisArtTempDir;
+    });
+
+    tearDown(() async {
+      LinuxMprisArtwork.cacheDirectoryOverride = null;
+      if (await mprisArtTempDir.exists()) {
+        await mprisArtTempDir.delete(recursive: true);
+      }
+    });
+
+    Uint8List buildLandscapePngBytes({
+      int width = 640,
+      int height = 360,
+    }) {
+      final rgba = Uint8List(width * height * 4);
+      final leftEdge = (width - height) ~/ 2;
+      final rightEdge = leftEdge + height;
+      for (var y = 0; y < height; y++) {
+        for (var x = 0; x < width; x++) {
+          final i = (y * width + x) * 4;
+          if (x < leftEdge) {
+            rgba[i] = 255;
+          } else if (x < rightEdge) {
+            rgba[i + 1] = 255;
+          } else {
+            rgba[i + 2] = 255;
+          }
+          rgba[i + 3] = 255;
+        }
+      }
+      return LinuxMprisArtwork.encodeRgbaToPng(rgba, width, height);
+    }
+
+    Uint8List buildPortraitPngBytes({
+      int width = 120,
+      int height = 240,
+    }) {
+      final rgba = Uint8List(width * height * 4);
+      final topEdge = (height - width) ~/ 2;
+      final bottomEdge = topEdge + width;
+      for (var y = 0; y < height; y++) {
+        for (var x = 0; x < width; x++) {
+          final i = (y * width + x) * 4;
+          if (y < topEdge) {
+            rgba[i] = 255;
+          } else if (y < bottomEdge) {
+            rgba[i + 1] = 255;
+          } else {
+            rgba[i + 2] = 255;
+          }
+          rgba[i + 3] = 255;
+        }
+      }
+      return LinuxMprisArtwork.encodeRgbaToPng(rgba, width, height);
+    }
+
+    Future<({int width, int height, Uint8List rgba})> decodePngFile(
+      String fileUri,
+    ) async {
+      final bytes = await File(Uri.parse(fileUri).toFilePath()).readAsBytes();
+      final codec = await ui.instantiateImageCodec(bytes);
+      try {
+        final frame = await codec.getNextFrame();
+        final image = frame.image;
+        try {
+          final data = await image.toByteData(
+            format: ui.ImageByteFormat.rawStraightRgba,
+          );
+          return (
+            width: image.width,
+            height: image.height,
+            rgba: data!.buffer.asUint8List(
+              data.offsetInBytes,
+              data.lengthInBytes,
+            ),
+          );
+        } finally {
+          image.dispose();
+        }
+      } finally {
+        codec.dispose();
+      }
+    }
+
+    ({int r, int g, int b, int a}) samplePixel(
+      Uint8List rgba,
+      int width,
+      int x,
+      int y,
+    ) {
+      final i = (y * width + x) * 4;
+      return (r: rgba[i], g: rgba[i + 1], b: rgba[i + 2], a: rgba[i + 3]);
+    }
+
+    test('Center-crops 16:9 landscape artwork to 256x256 square PNG without stretching', () async {
+      final sourceFile = File('${mprisArtTempDir.path}/landscape_raw');
+      await sourceFile.writeAsBytes(buildLandscapePngBytes(), flush: true);
+
+      final cache = LinuxMprisArtwork();
+      final outUri = await cache.prepareFromArtworkUri(sourceFile.path);
+      expect(outUri, isNotNull);
+      expect(outUri, startsWith('file://'));
+      expect(outUri, endsWith('_sq256.png'));
+
+      final decoded = await decodePngFile(outUri!);
+      expect(decoded.width, equals(256));
+      expect(decoded.height, equals(256));
+
+      // Sampling near left/center/right inside the output square confirms
+      // center-cropping of the green square region rather than stretching the
+      // outer red/blue bars into the box.
+      for (final x in [16, 128, 240]) {
+        final px = samplePixel(decoded.rgba, decoded.width, x, 128);
+        expect(px.g, greaterThan(220));
+        expect(px.r, lessThan(35));
+        expect(px.b, lessThan(35));
+      }
+    });
+
+    test('Center-crops portrait artwork smaller than 256px to exact 1:1 without upscaling', () async {
+      final sourceFile = File('${mprisArtTempDir.path}/portrait_raw');
+      await sourceFile.writeAsBytes(buildPortraitPngBytes(), flush: true);
+
+      final cache = LinuxMprisArtwork();
+      final outUri = await cache.prepareFromArtworkUri(sourceFile.path);
+      expect(outUri, isNotNull);
+      expect(outUri, endsWith('_sq256.png'));
+
+      final decoded = await decodePngFile(outUri!);
+      expect(decoded.width, equals(120));
+      expect(decoded.height, equals(120));
+
+      for (final y in [10, 60, 110]) {
+        final px = samplePixel(decoded.rgba, decoded.width, 60, y);
+        expect(px.g, greaterThan(220));
+        expect(px.r, lessThan(35));
+        expect(px.b, lessThan(35));
+      }
+    });
+
+    test('Keeps already-square local files untouched without creating derived PNG files', () async {
+      final rgba = Uint8List(300 * 300 * 4);
+      final squareFile = File('${mprisArtTempDir.path}/already_square');
+      await squareFile.writeAsBytes(
+        LinuxMprisArtwork.encodeRgbaToPng(rgba, 300, 300),
+        flush: true,
+      );
+
+      final cache = LinuxMprisArtwork();
+      final outUri = await cache.prepareFromArtworkUri(squareFile.path);
+      expect(outUri, equals(Uri.file(squareFile.path).toString()));
+
+      final generatedPngs = mprisArtTempDir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.png'))
+          .toList();
+      expect(generatedPngs, isEmpty);
+    });
+
+    test('Normalizes in-memory artworkBytes to a bounded 1:1 square PNG', () async {
+      final cache = LinuxMprisArtwork();
+      final landscapeBytes = buildLandscapePngBytes(width: 480, height: 270);
+      final outUri = await cache.prepareFromBytes(landscapeBytes);
+      expect(outUri, isNotNull);
+      expect(outUri, endsWith('_sq256.png'));
+
+      final decoded = await decodePngFile(outUri!);
+      expect(decoded.width, equals(256));
+      expect(decoded.height, equals(256));
+    });
+
+    test('LinuxMprisBridge serves normalized square mpris:artUrl via D-Bus properties and signals', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final settingsRepo = SettingsRepository(prefs);
+      final controller = FakePlaybackController(settingsRepository: settingsRepo);
+      final handler = TachyonAudioHandler(playbackController: controller);
+      final mpris = LinuxMprisBridge(
+        handler: handler,
+        playbackController: controller,
+        metadataDebounceDuration: const Duration(milliseconds: 15),
+        stateCoalesceDuration: const Duration(milliseconds: 5),
+      );
+      addTearDown(() {
+        mpris.dispose();
+        handler.dispose();
+        controller.dispose();
+      });
+
+      final landscapeFile = File('${mprisArtTempDir.path}/track_cover_wide');
+      await landscapeFile.writeAsBytes(buildLandscapePngBytes(), flush: true);
+
+      final track = Track(
+        id: 77,
+        filePath: '/music/wide_cover.flac',
+        title: 'Wide Cover Song',
+        durationMs: 200000,
+        fileSize: 4096,
+        modifiedAt: 1,
+        artworkUri: landscapeFile.path,
+      );
+
+      if (Platform.isLinux) {
+        await mpris.initialize();
+      }
+
+      controller.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [track.toAudioSource()],
+          isPlaying: true,
+          duration: const Duration(milliseconds: 200000),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      if (Platform.isLinux) {
+        await mpris.flushPendingSignalsForTest();
+      }
+
+      final mprisObj = TachyonMprisObject(mpris);
+      final metaResp = await mprisObj.getProperty(
+        'org.mpris.MediaPlayer2.Player',
+        'Metadata',
+      );
+      final variantDict =
+          (metaResp as DBusMethodSuccessResponse).values[0] as DBusVariant;
+      final metaDict = variantDict.value.asStringVariantDict();
+      final artUrl = metaDict['mpris:artUrl']?.asString();
+
+      expect(artUrl, isNotNull);
+      expect(artUrl, endsWith('_sq256.png'));
+      final decoded = await decodePngFile(artUrl!);
+      expect(decoded.width, equals(256));
+      expect(decoded.height, equals(256));
+
+      final allResp = await mprisObj.getAllProperties(
+        'org.mpris.MediaPlayer2.Player',
+      );
+      final allMap = (allResp as DBusGetAllPropertiesResponse).values[0]
+          .asStringVariantDict();
+      final allMeta = allMap['Metadata']!.asStringVariantDict();
+      expect(allMeta['mpris:artUrl']?.asString(), equals(artUrl));
     });
   });
 }

@@ -180,6 +180,7 @@ words:
   - heurística
   - HIDPI
   - HINSTANCE
+  - HKCU
   - HKEY
   - HMONITOR
   - HREDRAW
@@ -372,6 +373,7 @@ words:
   - println
   - procesable
   - PRODUCTVERSION
+  - Progids
   - proguard
   - pubspec
   - pwstr
@@ -455,6 +457,7 @@ words:
   - strdupv
   - strfreev
   - subcarpeta
+  - Subkey
   - SUBLANG
   - sublist
   - Submenús
@@ -496,6 +499,8 @@ words:
   - ultrarrápido
   - uncompromised
   - unhide
+  - uninsdeletekey
+  - uninsdeletevalue
   - uninst
   - uninstallexe
   - unliked
