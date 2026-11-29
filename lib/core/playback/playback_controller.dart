@@ -1,5 +1,6 @@
 // ignore_for_file: prefer_initializing_formals
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:miniaudio_player/miniaudio_player.dart' as ma;
@@ -25,6 +26,7 @@ export 'package:miniaudio_player/miniaudio_player.dart'
         Crossfeed,
         Equalizer,
         MiniaudioPlayerException,
+        ReplayGainConfig,
         ReplayGainMode,
         Reverb,
         SilenceSkipConfig,
@@ -105,6 +107,10 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
 
   final Map<String, Future<void>> _rpcInFlight = {};
   final Map<String, Future<void> Function()> _rpcPending = {};
+  final Map<int, ma.ReplayGainConfig> _syncedReplayGainBySourceId = {};
+  final LinkedHashMap<int, ma.ReplayGainConfig> _pendingReplayGainUpdates =
+      LinkedHashMap<int, ma.ReplayGainConfig>();
+  Future<void>? _replayGainSyncFuture;
 
   DateTime? _lastPersistenceTime;
   String? _lastPersistedFilePath;
@@ -246,6 +252,7 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
       ),
     );
     _syncSnapshotFromEngine(player, notifyAll: true);
+    _syncQueueReplayGainFromStore();
     _isInfiniteMixEnabled = player.state.infiniteMixEnabled;
     _setPosition(player.state.position);
     _setSystemPosition(player.state.position);
@@ -336,16 +343,22 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
         final durChanged = _state.duration != nextDur;
         _state = _state.copyWith(duration: nextDur);
         final cur = (this as PlaybackController).currentPlayable;
-        if (_isLibraryScanActive &&
-            dur != null &&
+        if (dur != null &&
             dur > Duration.zero &&
             cur is Track &&
-            (cur.isMetadataPending || cur.id == null) &&
             cur.durationMs <= 0) {
-          _store?.updatePendingTrackFromLivePlayback(
-            filePath: cur.filePath,
-            duration: dur,
-          );
+          if (cur.isEphemeral) {
+            _store?.updateEphemeralTrackFromLivePlayback(
+              filePath: cur.filePath,
+              duration: dur,
+            );
+          } else if ((_isLibraryScanActive || cur.isMetadataPending) &&
+              (cur.isMetadataPending || cur.id == null)) {
+            _store?.updatePendingTrackFromLivePlayback(
+              filePath: cur.filePath,
+              duration: dur,
+            );
+          }
         }
         if (durChanged) {
           _emitScoped([_trackNotifier]);
@@ -357,6 +370,7 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
           queue: q,
           currentIndex: player.state.currentIndex ?? 0,
         );
+        _syncQueueReplayGainFromStore();
         _emitScoped([_queueNotifier, _transportNotifier]);
       }),
       player.stream.isShuffled.listen((shuffled) {
@@ -414,8 +428,18 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
         if (playable.isStream) {
           _liveMetadataNotifier.value = meta;
           _emitScoped([_trackNotifier]);
-        } else if (_isLibraryScanActive &&
-            playable is Track &&
+        } else if (playable is Track && playable.isEphemeral) {
+          _liveMetadataNotifier.value = meta;
+          _emitScoped([_trackNotifier]);
+          if (meta != null) {
+            _store?.updateEphemeralTrackFromLivePlayback(
+              filePath: playable.filePath,
+              metadata: meta,
+              audioInfo: _audioInfoNotifier.value,
+            );
+          }
+        } else if (playable is Track &&
+            (_isLibraryScanActive || playable.isMetadataPending) &&
             (playable.isMetadataPending || playable.id == null)) {
           _liveMetadataNotifier.value = meta;
           _emitScoped([_trackNotifier]);
@@ -439,9 +463,17 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
         final playable = (this as PlaybackController).currentPlayable;
         if (playable?.isStream == true) {
           _emitScoped([_trackNotifier]);
-        } else if (_isLibraryScanActive &&
-            info != null &&
+        } else if (info != null &&
             playable is Track &&
+            playable.isEphemeral) {
+          _store?.updateEphemeralTrackFromLivePlayback(
+            filePath: playable.filePath,
+            audioInfo: info,
+          );
+          _emitScoped([_trackNotifier]);
+        } else if (info != null &&
+            playable is Track &&
+            (_isLibraryScanActive || playable.isMetadataPending) &&
             (playable.isMetadataPending || playable.id == null)) {
           _enrichPendingTrackFromLivePlayback(
             playable.filePath,
@@ -556,7 +588,9 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
   }
 
   bool _shouldEnableMetadataFor(AudioPlayable? playable) {
-    if (playable?.isStream == true) return true;
+    if (playable == null) return _isLibraryScanActive;
+    if (playable.isStream) return true;
+    if (playable is Track && !playable.isPersisted) return true;
     return _isLibraryScanActive;
   }
 
@@ -617,20 +651,153 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
     }
   }
 
+  void _syncQueueReplayGainFromStore() {
+    final p = _player;
+    if (_isDisposed || p == null) return;
+    final currentQueue = p.state.queue;
+    if (currentQueue.isEmpty) {
+      _syncedReplayGainBySourceId.clear();
+      _pendingReplayGainUpdates.clear();
+      return;
+    }
+
+    if (_syncedReplayGainBySourceId.isNotEmpty ||
+        _pendingReplayGainUpdates.isNotEmpty) {
+      final activeIds = <int>{
+        for (final item in currentQueue)
+          if (item.id != null) item.id!,
+      };
+      _syncedReplayGainBySourceId.removeWhere((id, _) => !activeIds.contains(id));
+      _pendingReplayGainUpdates.removeWhere((id, _) => !activeIds.contains(id));
+    }
+
+    final rawIdx = p.state.currentIndex ?? _state.currentIndex;
+    final activeIdx =
+        (rawIdx >= 0 && rawIdx < currentQueue.length) ? rawIdx : 0;
+    final nextIdx =
+        currentQueue.length > 1 ? (activeIdx + 1) % currentQueue.length : -1;
+
+    void enqueueIfNeeded(int idx, {bool prioritizeFront = false}) {
+      final item = currentQueue[idx];
+      final sourceId = item.id;
+      final raw = item.data;
+      if (sourceId == null || raw is! Track) return;
+      final canonical = _canonicalPlayable(raw);
+      if (canonical is! Track) return;
+      final targetGain = canonical.replayGainTrackGain;
+      if (targetGain == null || !targetGain.isFinite) return;
+      final rawPeak = canonical.replayGainTrackPeak;
+      final targetPeak = (rawPeak != null && rawPeak.isFinite && rawPeak > 0)
+          ? rawPeak
+          : 1.0;
+
+      final known =
+          _pendingReplayGainUpdates[sourceId] ??
+          _syncedReplayGainBySourceId[sourceId];
+      final currentGain = known?.gainDb ?? item.replayGainDb;
+      final currentPeak = known?.peak ?? item.replayPeak ?? 1.0;
+      if (currentGain != null &&
+          (currentGain - targetGain).abs() < 1e-4 &&
+          (currentPeak - targetPeak).abs() < 1e-4) {
+        return;
+      }
+
+      final cfg = ma.ReplayGainConfig(gainDb: targetGain, peak: targetPeak);
+      if (prioritizeFront && _pendingReplayGainUpdates.isNotEmpty) {
+        final rest = <int, ma.ReplayGainConfig>{};
+        for (final entry in _pendingReplayGainUpdates.entries) {
+          if (entry.key != sourceId) {
+            rest[entry.key] = entry.value;
+          }
+        }
+        _pendingReplayGainUpdates
+          ..clear()
+          ..[sourceId] = cfg
+          ..addAll(rest);
+      } else {
+        _pendingReplayGainUpdates[sourceId] = cfg;
+      }
+    }
+
+    // Prioritize next then active so active ends up strictly at the front.
+    if (nextIdx >= 0 && nextIdx != activeIdx) {
+      enqueueIfNeeded(nextIdx, prioritizeFront: true);
+    }
+    enqueueIfNeeded(activeIdx, prioritizeFront: true);
+    for (var i = 0; i < currentQueue.length; i++) {
+      if (i == activeIdx || i == nextIdx) continue;
+      enqueueIfNeeded(i);
+    }
+
+    if (_pendingReplayGainUpdates.isNotEmpty && _replayGainSyncFuture == null) {
+      _startReplayGainSyncDrain();
+    }
+  }
+
+  void _startReplayGainSyncDrain() {
+    Future<void> drain() async {
+      var syncedCount = 0;
+      while (!_isDisposed && _pendingReplayGainUpdates.isNotEmpty) {
+        final p = _player;
+        if (p == null) {
+          _pendingReplayGainUpdates.clear();
+          break;
+        }
+        final sourceId = _pendingReplayGainUpdates.keys.first;
+        final cfg = _pendingReplayGainUpdates.remove(sourceId)!;
+        if (!p.state.queue.any((e) => e.id == sourceId)) {
+          _syncedReplayGainBySourceId.remove(sourceId);
+          continue;
+        }
+        _syncedReplayGainBySourceId[sourceId] = cfg;
+        try {
+          await p.action.setReplayGain(cfg, id: sourceId);
+          syncedCount++;
+        } catch (e) {
+          if (identical(_syncedReplayGainBySourceId[sourceId], cfg)) {
+            _syncedReplayGainBySourceId.remove(sourceId);
+          }
+          _log.w(
+            'Failed to sync ReplayGain for sourceId=$sourceId: $e',
+          );
+        }
+      }
+      if (syncedCount > 0) {
+        _log.d(
+          'Synced ReplayGain to active engine queue for $syncedCount track(s)',
+        );
+      }
+    }
+
+    late final Future<void> tracked;
+    var syncCompleted = false;
+    tracked = drain().whenComplete(() {
+      syncCompleted = true;
+      if (identical(_replayGainSyncFuture, tracked)) {
+        _replayGainSyncFuture = null;
+      }
+      if (!_isDisposed && _pendingReplayGainUpdates.isNotEmpty) {
+        _startReplayGainSyncDrain();
+      }
+    });
+    if (!syncCompleted) {
+      _replayGainSyncFuture = tracked;
+    }
+  }
+
   void _onLibraryStoreUpdated() {
     if (_isDisposed) return;
     final store = _store;
     if (store == null) return;
     final ctrl = this as PlaybackController;
 
+    _syncQueueReplayGainFromStore();
+
     final cur = ctrl.currentTrack;
     final currentChanged = !identical(cur, _lastCanonicalCurrentTrack);
     if (currentChanged) {
       _lastCanonicalCurrentTrack = cur;
-      if (cur != null &&
-          !cur.isMetadataPending &&
-          cur.id != null &&
-          _liveMetadataNotifier.value != null) {
+      if (cur != null && cur.isPersisted && _liveMetadataNotifier.value != null) {
         _liveMetadataNotifier.value = null;
       }
       _checkHistoryLogging(_state);
@@ -689,6 +856,7 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
           engState.queue.isNotEmpty &&
           _wasPlayingBeforeStop,
     );
+    _syncQueueReplayGainFromStore();
     _checkHistoryLogging(_state);
     _checkStatePersistence(oldState, _state);
     _emitScoped([_trackNotifier, _queueNotifier, _transportNotifier]);
@@ -744,12 +912,17 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
     if (playable is! Track) return playable;
     final store = _store;
     if (store == null) return playable;
-    if (playable.id != null) {
+    if (playable.id != null && playable.id! > 0) {
       final existing = store.getTrackById(playable.id!);
       if (existing != null) return existing;
     }
-    final existing = store.getTrackByPath(playable.filePath);
-    return existing ?? playable;
+    final byPath = store.getTrackByPath(playable.filePath);
+    if (byPath != null) return byPath;
+    if (playable.id != null && playable.id! < 0) {
+      final ephemeral = store.getTrackById(playable.id!);
+      if (ephemeral != null) return ephemeral;
+    }
+    return playable;
   }
 
   void _applySavedDeviceIfAvailable(List<ma.AudioDevice> devices) {
@@ -863,6 +1036,11 @@ class PlaybackController extends _PlaybackControllerState
   @visibleForTesting
   int? get lastPersistedPositionMs => _lastPersistedPositionMs;
 
+  /// Waits for any in-flight ReplayGain queue synchronization RPCs to finish.
+  @visibleForTesting
+  Future<void> flushReplayGainSyncForTest() =>
+      _replayGainSyncFuture ?? Future<void>.value();
+
   /// Scoped listenable triggered when active track metadata changes.
   Listenable get trackListenable => _trackNotifier;
 
@@ -932,9 +1110,10 @@ class PlaybackController extends _PlaybackControllerState
     if (_isLibraryScanActive == active) return;
     _isLibraryScanActive = active;
     _syncMetadataEnabled();
-    if (!active &&
-        currentPlayable?.isStream != true &&
-        _liveMetadataNotifier.value != null) {
+    final cur = currentPlayable;
+    final usesDynamicMetadata =
+        cur?.isStream == true || (cur is Track && cur.isEphemeral);
+    if (!active && !usesDynamicMetadata && _liveMetadataNotifier.value != null) {
       _liveMetadataNotifier.value = null;
       _emitScoped([_trackNotifier]);
     }
@@ -1155,6 +1334,8 @@ class PlaybackController extends _PlaybackControllerState
   void dispose() {
     _log.d('Disposing PlaybackController');
     _isDisposed = true;
+    _pendingReplayGainUpdates.clear();
+    _syncedReplayGainBySourceId.clear();
     _store?.removeListener(_onLibraryStoreUpdated);
     _scanProgressSubscription?.cancel();
     for (final sub in _engineSubscriptions) {

@@ -2,11 +2,12 @@
 Name=Tachyon
 GenericName=Music Player
 Comment=Ultra-optimized lightweight music player with continuous crossfade and DSP audio effects
-Exec=tachyon %u
+Exec=tachyon %U
 Icon=${SNAP}/meta/gui/tachyon.png
 Type=Application
 Terminal=false
 StartupNotify=true
 StartupWMClass=dev.chomusuke.tachyon
 Categories=AudioVideo;Audio;Player;Music;
+MimeType=audio/mpeg;audio/mp3;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/x-opus+ogg;audio/wav;audio/x-wav;audio/aac;audio/mp4;audio/x-m4a;audio/aiff;audio/x-aiff;audio/webm;audio/x-matroska;audio/x-wavpack;audio/x-ape;audio/x-caf;audio/x-dsf;audio/x-ms-wma;application/ogg;application/vnd.apple.mpegurl;
 Keywords=Tachyon;Music;Player;Audio;Crossfade;Crossfeed;Equalizer;Reverb;DSP;Lyrics;FLAC;MP3;

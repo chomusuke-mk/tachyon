@@ -58,7 +58,7 @@ abstract final class TrackActionDialogs {
           if (confirmed != true) return;
         }
 
-        if (track.id != null) {
+        if (track.isPersisted) {
           await controller.addTrackToPlaylist(pl.id!, track.id!);
         }
         if (dialogContext.mounted) {
@@ -78,7 +78,7 @@ abstract final class TrackActionDialogs {
     final queueTracks = queue
         .map((e) => e.track)
         .whereType<Track>()
-        .where((t) => t.id != null)
+        .where((t) => t.isPersisted)
         .toList();
     if (queueTracks.isEmpty) return;
 

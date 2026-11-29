@@ -1,17 +1,21 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
+import 'package:tachyon/core/constants/app_defaults.dart';
 import 'package:tachyon/core/metadata/metadata_utils.dart';
+import 'package:tachyon/core/platform/file_picker_service.dart';
+import 'package:tachyon/core/playback/external_open_coordinator.dart';
+import 'package:tachyon/core/playback/playback_controller.dart';
+import 'package:tachyon/core/store/domain/track.dart';
+import 'package:tachyon/core/store/library_store.dart';
+import 'package:tachyon/features/library/presentation/controllers/library_controller.dart';
+import 'package:tachyon/features/locales/domain/locale.dart';
+import 'package:tachyon/features/locales/presentation/controllers/locale_controller.dart';
+import 'package:tachyon/features/search/presentation/controllers/tachyon_search_controller.dart';
+import 'package:tachyon/features/search/presentation/screens/search_screen.dart';
 import 'package:tachyon/shared/theme/app_theme.dart';
 import 'package:tachyon/shared/widgets/album_art_image.dart';
 import 'package:tachyon/shared/widgets/app_icon.dart';
 import 'package:tachyon/shared/widgets/track_tile.dart';
-import 'package:tachyon/features/locales/presentation/controllers/locale_controller.dart';
-import 'package:tachyon/core/playback/playback_controller.dart';
-import 'package:tachyon/core/store/domain/track.dart';
-import 'package:tachyon/features/search/presentation/screens/search_screen.dart';
-import 'package:tachyon/features/search/presentation/controllers/tachyon_search_controller.dart';
-
-import 'package:tachyon/features/library/presentation/controllers/library_controller.dart';
 
 /// Library screen listing all tracks with multi-select, card/list view, search, and sorting.
 class TracksScreen extends StatefulWidget {
@@ -56,6 +60,44 @@ class _TracksScreenState extends State<TracksScreen> {
         _selectedTrackIds.add(trackId);
       }
     });
+  }
+
+  Future<void> _openAudioFiles(
+    BuildContext context,
+    AppStringKey strings,
+  ) async {
+    final picked = await FilePickerService.pickAudioFiles(
+      dialogTitle: strings.trOpenFiles,
+      allowedExtensions: AppDefaults.supportedAudioExtensions.toList(),
+    );
+    if (picked.isEmpty || !mounted) return;
+
+    final coordinator = Provider.of<ExternalOpenCoordinator?>(
+      this.context,
+      listen: false,
+    );
+    if (coordinator != null) {
+      await coordinator.openPaths(picked);
+      return;
+    }
+
+    final store = Provider.of<LibraryStore?>(this.context, listen: false);
+    final playback = this.context.read<PlaybackController>();
+    final tracks = <Track>[
+      for (final path in picked)
+        store?.getPersistedTrackByPath(path) ??
+            store?.registerEphemeralTrack(path) ??
+            Track(
+              filePath: path,
+              title: MetadataUtils.fallbackTitleFromPathOrUrl(path),
+              durationMs: 0,
+              fileSize: 0,
+              modifiedAt: 1,
+            ),
+    ];
+    if (tracks.isNotEmpty) {
+      await playback.playAll(tracks, startIndex: 0, shuffle: false);
+    }
   }
 
   @override
@@ -113,6 +155,12 @@ class _TracksScreenState extends State<TracksScreen> {
               onPressed: _toggleSelectionMode,
             ),
           ] else ...[
+            IconButton(
+              key: const Key('tracks_btn_open_file'),
+              icon: const Icon(Icons.file_open_rounded),
+              tooltip: strings.trOpenFiles,
+              onPressed: () => _openAudioFiles(context, strings),
+            ),
             IconButton(
               icon: const Icon(Icons.search_rounded),
               tooltip: strings.srTitle,
@@ -313,6 +361,13 @@ class _TracksScreenState extends State<TracksScreen> {
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
                     ),
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.tonalIcon(
+                    key: const Key('tracks_empty_btn_open_file'),
+                    onPressed: () => _openAudioFiles(context, strings),
+                    icon: const Icon(Icons.file_open_rounded),
+                    label: Text(strings.trOpenFiles),
                   ),
                 ],
               ),

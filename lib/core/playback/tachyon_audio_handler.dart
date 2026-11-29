@@ -115,7 +115,7 @@ class TachyonAudioHandler extends as_lib.BaseAudioHandler
 
   void _syncFromPlaybackState(PlaybackState state, {Duration? position}) {
     if (_isDisposed) return;
-    final playable = state.currentPlayable;
+    final playable = playbackController.currentPlayable ?? state.currentPlayable;
 
     if (playable != null) {
       final displayMeta = playbackController.currentDisplayMetadata;
@@ -123,8 +123,18 @@ class TachyonAudioHandler extends as_lib.BaseAudioHandler
       final artistNames = displayMeta?.subtitle ?? playable.artistNames.join(', ');
       final albumName = displayMeta?.album ?? playable.albumTitle ?? '';
       final artworkUri = displayMeta?.artworkUri ?? playable.artworkUri ?? '';
+      final Duration? effectiveDuration;
+      if (playable.isStream) {
+        effectiveDuration = null;
+      } else if (playable.duration > Duration.zero) {
+        effectiveDuration = playable.duration;
+      } else if (playbackController.duration > Duration.zero) {
+        effectiveDuration = playbackController.duration;
+      } else {
+        effectiveDuration = playable.duration;
+      }
       final signature =
-          '${playable.filePath}|$effectiveTitle|$artistNames|$albumName|${playable.duration.inMilliseconds}|$artworkUri';
+          '${playable.filePath}|$effectiveTitle|$artistNames|$albumName|${effectiveDuration?.inMilliseconds ?? 0}|$artworkUri';
 
       if (signature != _lastEmittedMediaSignature) {
         _lastEmittedMediaSignature = signature;
@@ -137,7 +147,7 @@ class TachyonAudioHandler extends as_lib.BaseAudioHandler
           title: effectiveTitle,
           artist: artistNames.isNotEmpty ? artistNames : null,
           album: albumName.isNotEmpty ? albumName : null,
-          duration: playable.isStream ? null : playable.duration,
+          duration: effectiveDuration,
           artUri: uri,
         );
         _log.d('Emitting MediaItem: id=${item.id} title="${item.title}" artist=${item.artist}');

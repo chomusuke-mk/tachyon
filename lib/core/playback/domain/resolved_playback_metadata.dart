@@ -146,7 +146,7 @@ class ResolvedPlaybackMetadata {
       );
     }
 
-    if (playable is Track && !playable.isMetadataPending && playable.id != null) {
+    if (playable is Track && playable.isPersisted) {
       return ResolvedPlaybackMetadata(
         title: playable.title,
         subtitle: playable.artistNames.join(', '),

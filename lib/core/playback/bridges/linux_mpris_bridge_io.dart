@@ -101,6 +101,32 @@ class LinuxMprisBridge {
   /// The current playback position in microseconds.
   int get positionMicros => playbackController.position.inMicroseconds;
 
+  static DBusObjectPath _trackObjectPathForPlayable(AudioPlayable playable) {
+    final id = playable.id;
+    final String segment;
+    if (id != null && id > 0) {
+      segment = 't_$id';
+    } else if (id != null && id < 0) {
+      final absId = id.abs();
+      segment = absId > 0 ? 'e_$absId' : 'e_min';
+    } else {
+      segment = 'p_${playable.filePath.hashCode & 0x7fffffff}';
+    }
+    return DBusObjectPath('/org/mpris/MediaPlayer2/Track/$segment');
+  }
+
+  static DBusObjectPath _trackObjectPathForMediaItemId(String mediaItemId) {
+    final hash = mediaItemId.hashCode & 0x7fffffff;
+    return DBusObjectPath('/org/mpris/MediaPlayer2/Track/i_$hash');
+  }
+
+  Duration _resolvePlayableDuration(AudioPlayable playable) {
+    if (playable.isStream) return Duration.zero;
+    if (playable.duration > Duration.zero) return playable.duration;
+    final liveDuration = playbackController.duration;
+    return liveDuration > Duration.zero ? liveDuration : Duration.zero;
+  }
+
   String _computeMetadataSignature() {
     final playable =
         playbackController.currentPlayable ?? playbackController.currentTrack;
@@ -112,7 +138,8 @@ class LinuxMprisBridge {
       final albumName = displayMeta?.album ?? playable.albumTitle ?? '';
       final artworkUri =
           displayMeta?.artworkUri ?? playable.artworkUri ?? '';
-      return '${playable.id ?? playable.filePath}|$title|$artistNames|$albumName|${playable.duration.inMilliseconds}|$artworkUri';
+      final durationMs = _resolvePlayableDuration(playable).inMilliseconds;
+      return '${playable.id ?? playable.filePath}|$title|$artistNames|$albumName|$durationMs|$artworkUri';
     }
     final item = handler.mediaItem.value;
     if (item == null) return '';
@@ -125,7 +152,6 @@ class LinuxMprisBridge {
         playbackController.currentPlayable ?? playbackController.currentTrack;
     if (playable != null) {
       final displayMeta = playbackController.currentDisplayMetadata;
-      final objId = playable.id ?? playable.filePath.hashCode.abs();
       final title = displayMeta?.title ?? playable.title;
       final subtitle = displayMeta?.subtitle ?? '';
       final artistList = subtitle.isNotEmpty
@@ -137,14 +163,13 @@ class LinuxMprisBridge {
       final artUri = TachyonAudioHandler.resolveArtworkUri(
         displayMeta?.artworkUri ?? playable.artworkUri,
       )?.toString();
+      final effectiveDuration = _resolvePlayableDuration(playable);
 
       return DBusDict.stringVariant({
-        'mpris:trackid': DBusObjectPath.unchecked(
-          '/org/mpris/MediaPlayer2/Track/t_$objId',
-        ),
+        'mpris:trackid': _trackObjectPathForPlayable(playable),
         'xesam:title': DBusString(title),
-        if (playable.duration.inMicroseconds > 0)
-          'mpris:length': DBusInt64(playable.duration.inMicroseconds),
+        if (effectiveDuration.inMicroseconds > 0)
+          'mpris:length': DBusInt64(effectiveDuration.inMicroseconds),
         'xesam:artist': DBusArray.string(artistList),
         if (albumName != null && albumName.isNotEmpty)
           'xesam:album': DBusString(albumName),
@@ -168,12 +193,9 @@ class LinuxMprisBridge {
     final artUri = item.artUri?.toString();
     final artist = item.artist;
     final album = item.album;
-    final itemObjId = item.id.hashCode.abs();
 
     return DBusDict.stringVariant({
-      'mpris:trackid': DBusObjectPath.unchecked(
-        '/org/mpris/MediaPlayer2/Track/i_$itemObjId',
-      ),
+      'mpris:trackid': _trackObjectPathForMediaItemId(item.id),
       'xesam:title': DBusString(item.title),
       if (duration != null) 'mpris:length': DBusInt64(duration.inMicroseconds),
       'xesam:artist': DBusArray.string(
@@ -328,12 +350,18 @@ class LinuxMprisBridge {
     Future<void> run() async {
       if (_isDisposed || _mprisObject == null) return;
       try {
-        _log.vLazy(() => 'Emit PropertiesChanged keys=${changedProperties.keys.toList()}');
-        obj.emitPropertiesChanged(
+        _log.vLazy(
+          () => 'Emit PropertiesChanged keys=${changedProperties.keys.toList()}',
+        );
+        await obj.emitPropertiesChanged(
           'org.mpris.MediaPlayer2.Player',
           changedProperties: changedProperties,
         );
-      } catch (_) {}
+      } on DBusClosedException catch (e) {
+        _log.w('MPRIS D-Bus connection closed during emit: $e');
+      } catch (e) {
+        _log.w('Failed to emit MPRIS PropertiesChanged: $e');
+      }
     }
 
     final next = prev == null ? Future<void>.sync(run) : prev.then((_) => run());
@@ -420,18 +448,23 @@ class LinuxMprisBridge {
     _mediaItemSub?.cancel();
     _playbackStateSub?.cancel();
 
-    if (_mprisObject != null && _client != null) {
-      try {
-        _client!.unregisterObject(_mprisObject!);
-      } catch (_) {}
-    }
-
-    try {
-      _client?.close();
-    } catch (_) {}
-
+    final client = _client;
+    final mprisObj = _mprisObject;
     _mprisObject = null;
     _client = null;
+
+    if (client != null) {
+      unawaited(() async {
+        if (mprisObj != null) {
+          try {
+            await client.unregisterObject(mprisObj);
+          } catch (_) {}
+        }
+        try {
+          await client.close();
+        } catch (_) {}
+      }());
+    }
   }
 }
 

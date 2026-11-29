@@ -1,10 +1,15 @@
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:tachyon/core/logging/app_logger.dart';
 import 'package:tachyon/core/storage/persistent_binary_storage.dart';
 
 /// Web implementation of file and media picking backed by persistent storage.
 abstract final class FilePickerService {
   static const _log = ScopedLogger('FilePickerWeb');
+
+  /// Optional test hook overriding [pickAudioFiles] in widget tests.
+  @visibleForTesting
+  static Future<List<String>> Function()? pickAudioFilesOverride;
 
   /// Returns `null` because directory selection is not supported on the web.
   static Future<String?> pickDirectory({
@@ -51,6 +56,9 @@ abstract final class FilePickerService {
     String? initialDirectory,
     List<String>? allowedExtensions,
   }) async {
+    if (pickAudioFilesOverride != null) {
+      return pickAudioFilesOverride!();
+    }
     try {
       final exts = allowedExtensions
           ?.map((e) => e.startsWith('.') ? e.substring(1) : e)

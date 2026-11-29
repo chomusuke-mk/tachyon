@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "win32_window.h"
 
@@ -29,6 +30,8 @@ class FlutterWindow : public Win32Window {
 
  private:
   void SetupWindowStateChannel();
+  void SetupExternalOpenChannel();
+  void HandleExternalFilesOpened(const std::vector<std::string>& paths);
   void EmitWindowStateChanged();
   void EmitTrayAction(const std::string& action);
   flutter::EncodableMap BuildWindowStateMap() const;
@@ -45,6 +48,12 @@ class FlutterWindow : public Win32Window {
   // Bidirectional MethodChannel for window & tray state synchronization.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_state_channel_;
+
+  // Bidirectional MethodChannel for external file-open forwarding.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      external_open_channel_;
+  std::vector<std::string> pending_external_files_;
+  bool external_open_ready_ = false;
 
   bool is_minimized_ = false;
   bool is_focused_ = true;

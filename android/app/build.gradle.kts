@@ -19,7 +19,7 @@ android {
             useLegacyPackaging = true
         }
         dex {
-            useLegacyPackaging = false
+            useLegacyPackaging = true
         }
     }
 
@@ -71,11 +71,9 @@ flutter {
     source = "../.."
 }
 
-// Excluir archivos Web (.wasm, .js) e íconos de escritorio (.ico) de flutter_assets
 tasks.withType<Copy>().configureEach {
     if (name.startsWith("copyFlutterAssets")) {
         exclude(
-            "**/packages/haudiotagger/pkg/**",
             "**/*.wasm",
             "**/*.js",
             "**/*.ico"

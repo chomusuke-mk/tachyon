@@ -50,6 +50,7 @@ words:
   - bloqueante
   - bluetooth
   - Bokmål
+  - BROWSABLE
   - bugtracker
   - Buildables
   - buildlog
@@ -281,6 +282,7 @@ words:
   - madvise
   - malloc
   - márcalo
+  - matroska
   - Menlo
   - mensajito
   - Menü
@@ -296,6 +298,7 @@ words:
   - Moffat
   - molestoso
   - Motorstatus
+  - mpegurl
   - mpris
   - MPRIS
   - MSGSEND
@@ -526,6 +529,7 @@ words:
   - wakeups
   - wasapi
   - WASAPI
+  - wavpack
   - wayland
   - WCAG
   - Wconditional

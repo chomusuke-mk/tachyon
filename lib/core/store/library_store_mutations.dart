@@ -3,25 +3,26 @@ part of 'library_store.dart';
 mixin _LibraryStoreMutationsMixin on _LibraryStoreState {
   /// Registers an external unindexed track with a negative ID (`id < 0`) for
   /// instant playback without polluting indexed collections or SQLite.
+  ///
+  /// Reuses any matching track already indexed in [LibraryStore] or previously
+  /// registered as an ephemeral entry for [filePath].
   Track registerEphemeralTrack(
     String filePath, {
     String? title,
     String? artist,
   }) {
-    final existing = _tracksByPath[filePath];
+    final existing = (this as LibraryStore).getTrackByPath(filePath);
     if (existing != null) return existing;
-
-    for (final track in _ephemeralTracksById.values) {
-      if (track.filePath == filePath) return track;
-    }
 
     final id = _nextEphemeralId--;
     final filename = p.basenameWithoutExtension(filePath);
+    final extClean = p.extension(filePath).replaceAll('.', '').toUpperCase();
     final track = Track(
       id: id,
       filePath: filePath,
       title: title ?? (filename.isNotEmpty ? filename : filePath),
       durationMs: 0,
+      codec: extClean.isNotEmpty ? extClean : null,
       fileSize: 0,
       modifiedAt: DateTime.now().millisecondsSinceEpoch,
       artists: artist != null && artist.isNotEmpty
@@ -30,6 +31,146 @@ mixin _LibraryStoreMutationsMixin on _LibraryStoreState {
     );
     _ephemeralTracksById[id] = track;
     return track;
+  }
+
+  /// Registers a session alias from a temporary path [sourcePath] to a
+  /// permanently stored [targetPath] and notifies listeners.
+  void registerPathAlias(String sourcePath, String targetPath) {
+    _pathAliases[sourcePath] = targetPath;
+    _pathAliases[_canonicalPathKey(sourcePath)] = targetPath;
+    notifyListeners();
+  }
+
+  /// Enriches an ephemeral external track at [filePath] using live playback
+  /// [metadata], [audioInfo], or [duration] without persisting cover art to disk.
+  Track? updateEphemeralTrackFromLivePlayback({
+    required String filePath,
+    ma.AudioMetadata? metadata,
+    ma.AudioInfo? audioInfo,
+    Duration? duration,
+  }) {
+    final canonical = _canonicalPathKey(filePath);
+    Track? existing;
+    for (final t in _ephemeralTracksById.values) {
+      if (t.filePath == filePath || _canonicalPathKey(t.filePath) == canonical) {
+        existing = t;
+        break;
+      }
+    }
+    if (existing == null || existing.id == null) return null;
+
+    String? nonEmpty(String? v) {
+      final trimmed = v?.trim();
+      return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    }
+
+    final nextTitle = nonEmpty(metadata?.title) ?? existing.title;
+
+    List<Artist> nextArtists = existing.artists;
+    final rawTrackArtist = nonEmpty(metadata?.trackArtist);
+    final rawAlbumArtist = nonEmpty(metadata?.albumArtist);
+    if (rawTrackArtist != null) {
+      final parsed = rawTrackArtist
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .map((name) => Artist(name: name))
+          .toList(growable: false);
+      if (parsed.isNotEmpty) {
+        nextArtists = parsed;
+      }
+    } else if (rawAlbumArtist != null && existing.artists.isEmpty) {
+      nextArtists = [Artist(name: rawAlbumArtist)];
+    }
+
+    final albumName = nonEmpty(metadata?.album);
+    final nextYear = metadata?.year ?? existing.year;
+    final Album? nextAlbum = albumName != null
+        ? Album(name: albumName, year: nextYear)
+        : existing.album;
+
+    final infoDurMs = audioInfo?.duration?.inMilliseconds ?? 0;
+    final argDurMs = duration?.inMilliseconds ?? 0;
+    final nextDurationMs = infoDurMs > 0
+        ? infoDurMs
+        : (argDurMs > 0 ? argDurMs : existing.durationMs);
+
+    final nextBitrate = (audioInfo != null && audioInfo.bitrate > 0)
+        ? audioInfo.bitrate
+        : existing.bitrate;
+    final nextSampleRate = (audioInfo != null && audioInfo.sampleRate > 0)
+        ? audioInfo.sampleRate
+        : existing.sampleRate;
+    final nextChannels = (audioInfo != null && audioInfo.channels > 0)
+        ? audioInfo.channels
+        : existing.channels;
+    final nextCodec =
+        (audioInfo != null &&
+            audioInfo.codec.isNotEmpty &&
+            audioInfo.codec != 'Unknown')
+        ? audioInfo.codec
+        : existing.codec;
+
+    final nextTrackNumber = metadata?.trackNumber ?? existing.trackNumber;
+    final nextDiscNumber = metadata?.discNumber ?? existing.discNumber;
+    final nextGain =
+        ParseUtils.parseDouble(metadata?.replayGainTrackGain) ??
+        existing.replayGainTrackGain;
+    final nextPeak =
+        ParseUtils.parseDouble(metadata?.replayGainTrackPeak) ??
+        existing.replayGainTrackPeak;
+
+    bool artistsEqual(List<Artist> a, List<Artist> b) {
+      if (identical(a, b)) return true;
+      if (a.length != b.length) return false;
+      for (int i = 0; i < a.length; i++) {
+        if (a[i].name != b[i].name) return false;
+      }
+      return true;
+    }
+
+    if (nextTitle == existing.title &&
+        artistsEqual(existing.artists, nextArtists) &&
+        nextAlbum?.name == existing.album?.name &&
+        nextYear == existing.year &&
+        nextTrackNumber == existing.trackNumber &&
+        nextDiscNumber == existing.discNumber &&
+        nextDurationMs == existing.durationMs &&
+        nextBitrate == existing.bitrate &&
+        nextSampleRate == existing.sampleRate &&
+        nextChannels == existing.channels &&
+        nextCodec == existing.codec &&
+        nextGain == existing.replayGainTrackGain &&
+        nextPeak == existing.replayGainTrackPeak) {
+      return existing;
+    }
+
+    final updated = Track(
+      id: existing.id,
+      filePath: existing.filePath,
+      title: nextTitle,
+      trackNumber: nextTrackNumber,
+      discNumber: nextDiscNumber,
+      year: nextYear,
+      durationMs: nextDurationMs,
+      bitrate: nextBitrate,
+      sampleRate: nextSampleRate,
+      channels: nextChannels,
+      codec: nextCodec,
+      fileSize: existing.fileSize,
+      modifiedAt: existing.modifiedAt,
+      replayGainTrackGain: nextGain,
+      replayGainTrackPeak: nextPeak,
+      waveform: existing.waveform,
+      artworkUri: existing.artworkUri,
+      album: nextAlbum,
+      genres: existing.genres,
+      artists: nextArtists,
+      isMetadataPending: false,
+    );
+    _ephemeralTracksById[existing.id!] = updated;
+    notifyListeners();
+    return updated;
   }
 
   /// Updates metadata of an ephemeral track after background extraction completes.
@@ -64,6 +205,10 @@ mixin _LibraryStoreMutationsMixin on _LibraryStoreState {
       if (identical(_tracksByPath[path], removed)) {
         _tracksByPath.remove(path);
       }
+      final staleNorm = _canonicalPathKey(path);
+      if (identical(_tracksByNormalizedPath[staleNorm], removed)) {
+        _tracksByNormalizedPath.remove(staleNorm);
+      }
       final dir = p.normalize(p.dirname(path));
       _tracksByDirectory[dir]?.removeWhere((t) => identical(t, removed));
       _allTracks.removeWhere((t) => identical(t, removed));
@@ -71,7 +216,11 @@ mixin _LibraryStoreMutationsMixin on _LibraryStoreState {
     }
 
     for (final file in files) {
-      if (_tracksByPath.containsKey(file.path)) continue;
+      final normPath = _canonicalPathKey(file.path);
+      if (_tracksByPath.containsKey(file.path) ||
+          _tracksByNormalizedPath.containsKey(normPath)) {
+        continue;
+      }
       final extClean = p.extension(file.path).replaceAll('.', '').toUpperCase();
       final baseName = p.basenameWithoutExtension(file.path);
       final title = baseName.isNotEmpty ? baseName : p.basename(file.path);
@@ -87,6 +236,7 @@ mixin _LibraryStoreMutationsMixin on _LibraryStoreState {
       );
       _pendingDiscoveredByPath[file.path] = provisional;
       _tracksByPath[file.path] = provisional;
+      _tracksByNormalizedPath[normPath] = provisional;
       final dir = p.normalize(p.dirname(file.path));
       _tracksByDirectory.putIfAbsent(dir, () => []).add(provisional);
       _allTracks.add(provisional);
@@ -109,6 +259,10 @@ mixin _LibraryStoreMutationsMixin on _LibraryStoreState {
       final track = entry.value;
       if (identical(_tracksByPath[path], track)) {
         _tracksByPath.remove(path);
+      }
+      final normPath = _canonicalPathKey(path);
+      if (identical(_tracksByNormalizedPath[normPath], track)) {
+        _tracksByNormalizedPath.remove(normPath);
       }
       final dir = p.normalize(p.dirname(path));
       _tracksByDirectory[dir]?.removeWhere((t) => identical(t, track));
@@ -262,6 +416,7 @@ mixin _LibraryStoreMutationsMixin on _LibraryStoreState {
 
     _pendingDiscoveredByPath[filePath] = updated;
     _tracksByPath[filePath] = updated;
+    _tracksByNormalizedPath[_canonicalPathKey(filePath)] = updated;
 
     final allIdx = _allTracks.indexWhere((t) => identical(t, existing));
     if (allIdx != -1) {
@@ -496,6 +651,10 @@ mixin _LibraryStoreMutationsMixin on _LibraryStoreState {
     final track = _tracksById.remove(trackId);
     if (track == null) return;
     _tracksByPath.remove(track.filePath);
+    final normPath = _canonicalPathKey(track.filePath);
+    if (identical(_tracksByNormalizedPath[normPath], track)) {
+      _tracksByNormalizedPath.remove(normPath);
+    }
     final trackDir = p.normalize(p.dirname(track.filePath));
     _tracksByDirectory[trackDir]?.removeWhere((t) => t.id == trackId);
     _allTracks.removeWhere((t) => t.id == trackId);

@@ -330,6 +330,11 @@ class AppStringKey {
   String get trMoreActions => _localizedStrings['tr_more_actions'] ?? '';
   /// Localized string for `tr_shuffle_all` ("Shuffle all tracks").
   String get trShuffleAll => _localizedStrings['tr_shuffle_all'] ?? '';
+  /// Localized string for `tr_open_files` ("Open audio files").
+  String get trOpenFiles => _localizedStrings['tr_open_files'] ?? '';
+  /// Localized string for `tr_added_to_music_sources` ("Added to music sources and Liked Songs").
+  String get trAddedToMusicSources =>
+      _localizedStrings['tr_added_to_music_sources'] ?? '';
 
   // ---------------------------------------------------------------------------
   // al_: Albums Screen & Detail
@@ -500,6 +505,13 @@ class AppStringKey {
   String get permMusicTitle => _localizedStrings['perm_music_title'] ?? '';
   /// Localized string for `perm_music_desc` ("Read the audio files stored on your device.").
   String get permMusicDesc => _localizedStrings['perm_music_desc'] ?? '';
+  /// Localized string for `perm_video_title` ("Video files").
+  String get permVideoTitle => _localizedStrings['perm_video_title'] ?? '';
+  /// Localized string for `perm_video_desc` ("Read audio tracks from video files like MKV or WebM stored on your device.").
+  String get permVideoDesc => _localizedStrings['perm_video_desc'] ?? '';
+  /// Localized string for `perm_optional_badge` ("Optional").
+  String get permOptionalBadge =>
+      _localizedStrings['perm_optional_badge'] ?? '';
   /// Localized string for `perm_granted` ("Allowed").
   String get permGranted => _localizedStrings['perm_granted'] ?? '';
   /// Localized string for `perm_grant_access` ("Allow").
@@ -1320,7 +1332,7 @@ class AppStringKey {
     'tr_sort_date_added', 'tr_sort_duration', 'tr_sort_ascending',
     'tr_sort_descending', 'tr_file_path', 'tr_codec', 'tr_file_size',
     'tr_unknown_artist', 'tr_added_to_playlist','tr_more_actions',
-    'tr_shuffle_all',
+    'tr_shuffle_all', 'tr_open_files', 'tr_added_to_music_sources',
     // al_
     'al_title', 'al_search_hint', 'al_tracks_count', 'al_release_year',
     'al_play_all', 'al_shuffle_all', 'al_add_queue', 'al_add_playlist',
@@ -1352,6 +1364,7 @@ class AppStringKey {
     'g_play_all', 'g_shuffle_all', 'g_no_genres', 'g_no_genres_desc',
     // perm_
     'perm_title', 'perm_subtitle', 'perm_music_title', 'perm_music_desc',
+    'perm_video_title', 'perm_video_desc', 'perm_optional_badge',
     'perm_granted',
     'perm_grant_access', 'perm_open_settings', 'perm_denied_hint',
     'perm_continue',

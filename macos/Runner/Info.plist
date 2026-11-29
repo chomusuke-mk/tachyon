@@ -28,5 +28,52 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Audio File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.audio</string>
+				<string>public.mp3</string>
+				<string>public.mpeg-4-audio</string>
+				<string>public.aiff-audio</string>
+				<string>public.aac-audio</string>
+				<string>com.microsoft.waveform-audio</string>
+				<string>org.xiph.flac</string>
+				<string>org.xiph.ogg-vorbis</string>
+				<string>org.xiph.opus</string>
+			</array>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mp3</string>
+				<string>flac</string>
+				<string>wav</string>
+				<string>ogg</string>
+				<string>oga</string>
+				<string>opus</string>
+				<string>m4a</string>
+				<string>m4b</string>
+				<string>aac</string>
+				<string>aiff</string>
+				<string>aif</string>
+				<string>wv</string>
+				<string>ape</string>
+				<string>mka</string>
+				<string>webm</string>
+				<string>caf</string>
+				<string>dsf</string>
+				<string>mp2</string>
+				<string>mp4</string>
+				<string>wma</string>
+				<string>m3u8</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

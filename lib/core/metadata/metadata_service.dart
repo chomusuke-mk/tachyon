@@ -10,6 +10,7 @@ import 'package:tachyon/core/metadata/domain/discovered_audio_file.dart';
 import 'package:tachyon/core/metadata/domain/scan_progress.dart';
 import 'package:tachyon/core/metadata/metadata_utils.dart';
 import 'package:tachyon/core/storage/persistent_binary_storage.dart';
+import 'package:tachyon/core/store/domain/track.dart';
 import 'package:tachyon/core/store/library_store.dart';
 import 'package:tachyon/core/lifecycle/memory_optimizer.dart';
 
@@ -129,6 +130,111 @@ class MetadataService {
   void dispose() {
     cancelScan();
     _progressController.close();
+  }
+
+  /// Extracts metadata for a single [filePath], persists it to [database],
+  /// reloads [store], and returns the persisted [Track] if successful.
+  ///
+  /// Uses [fallbackTrack] fields when audio extraction cannot run (for example,
+  /// if cover cache storage has not been initialized in an isolated test).
+  Future<Track?> indexSingleFile(
+    String filePath, {
+    Track? fallbackTrack,
+  }) async {
+    final clean = filePath.trim();
+    if (clean.isEmpty) return null;
+
+    final stopwatch = Stopwatch()..start();
+    final isRemoteUrl =
+        clean.startsWith('http://') || clean.startsWith('https://');
+    int fileSize = fallbackTrack?.fileSize ?? 0;
+    int modifiedAt = fallbackTrack?.modifiedAt ?? 1;
+
+    if (!isRemoteUrl) {
+      final stat = await PersistentBinaryStorage.statFile(clean);
+      if (stat == null || stat.size <= 0) {
+        _log.w('Cannot index single file (missing or empty): $clean');
+        return null;
+      }
+      fileSize = stat.size;
+      modifiedAt = stat.modifiedAt;
+    } else {
+      final uri = Uri.tryParse(clean);
+      if (uri == null || uri.host.isEmpty) return null;
+      if (modifiedAt <= 0) modifiedAt = 1;
+    }
+
+    ExtractedTrackData? extracted;
+    if (MetadataUtils.thumbnailsDirectory != null &&
+        MetadataUtils.tempDirectory != null) {
+      try {
+        extracted = await MetadataUtils.extractTrackMetadata(
+          filePath: clean,
+          knownFileSize: fileSize,
+          knownModifiedAt: modifiedAt,
+        );
+      } catch (e, st) {
+        _log.w(
+          'Single-file extraction failed for $clean; using fallback metadata: $e',
+        );
+        _log.vLazy(() => '$st');
+      }
+    }
+
+    extracted ??= _buildFallbackExtractedTrackData(
+      filePath: clean,
+      fileSize: fileSize,
+      modifiedAt: modifiedAt,
+      fallbackTrack: fallbackTrack,
+    );
+
+    try {
+      await database.upsertTracks([extracted]);
+      await store.reloadFromDatabase();
+      final persisted = store.getPersistedTrackByPath(clean);
+      _log.i(
+        'Indexed single file in ${stopwatch.elapsedMilliseconds}ms: '
+        'id=${persisted?.id} title="${persisted?.title ?? extracted.title}"',
+      );
+      return persisted;
+    } catch (e, st) {
+      _log.e('Failed to index single file $clean', error: e, stackTrace: st);
+      return null;
+    } finally {
+      stopwatch.stop();
+    }
+  }
+
+  static ExtractedTrackData _buildFallbackExtractedTrackData({
+    required String filePath,
+    required int fileSize,
+    required int modifiedAt,
+    Track? fallbackTrack,
+  }) {
+    final extClean = p.extension(filePath).replaceAll('.', '').toUpperCase();
+    final rawTitle = fallbackTrack?.title.trim();
+    final title = (rawTitle != null && rawTitle.isNotEmpty)
+        ? rawTitle
+        : MetadataUtils.fallbackTitleFromPathOrUrl(filePath);
+    return ExtractedTrackData(
+      filePath: filePath,
+      title: title,
+      artistNames: fallbackTrack?.artistNames ?? const [],
+      albumArtistName: fallbackTrack?.artists.firstOrNull?.name,
+      albumName: fallbackTrack?.albumTitle,
+      trackNumber: fallbackTrack?.trackNumber,
+      discNumber: fallbackTrack?.discNumber ?? 1,
+      year: fallbackTrack?.year,
+      durationMs: fallbackTrack?.durationMs ?? 0,
+      bitrate: fallbackTrack?.bitrate,
+      sampleRate: fallbackTrack?.sampleRate,
+      channels: fallbackTrack?.channels,
+      codec: fallbackTrack?.codec ?? (extClean.isNotEmpty ? extClean : null),
+      fileSize: fileSize,
+      modifiedAt: modifiedAt,
+      replayGainTrackGain: fallbackTrack?.replayGainTrackGain,
+      replayGainTrackPeak: fallbackTrack?.replayGainTrackPeak,
+    );
   }
 
   void _processNextQueuedScan() {

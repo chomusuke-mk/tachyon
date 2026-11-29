@@ -381,6 +381,10 @@ abstract final class PersistentBinaryStorage {
     }
   }
 
+  /// Returns [filePath] unchanged on Web where picked audio is already stored in OPFS.
+  static Future<String> promoteOpenedAudioCacheFile(String filePath) async =>
+      filePath.trim();
+
   /// Writes custom background [bytes] under a sanitized [fileName] into OPFS `backgrounds/`.
   static Future<String?> saveCustomBackgroundBytes(
     String fileName,

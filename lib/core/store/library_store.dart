@@ -9,6 +9,7 @@ import 'package:tachyon/core/logging/app_logger.dart';
 import 'package:tachyon/core/metadata/domain/discovered_audio_file.dart';
 import 'package:tachyon/core/metadata/metadata_utils.dart';
 import 'package:tachyon/core/playback/domain/radio_station.dart';
+import 'package:tachyon/core/storage/persistent_binary_storage.dart';
 import 'package:tachyon/core/store/domain/album.dart';
 import 'package:tachyon/core/store/domain/album_sort_option.dart';
 import 'package:tachyon/core/store/domain/artist.dart';
@@ -37,6 +38,8 @@ abstract class _LibraryStoreState extends ChangeNotifier {
 
   final Map<int, Track> _tracksById = {};
   final Map<String, Track> _tracksByPath = {};
+  final Map<String, Track> _tracksByNormalizedPath = {};
+  final Map<String, String> _pathAliases = {};
   final Map<String, List<Track>> _tracksByDirectory = {};
   final Map<int, Album> _albumsById = {};
   final Map<int, Artist> _artistsById = {};
@@ -83,6 +86,17 @@ abstract class _LibraryStoreState extends ChangeNotifier {
     _playlistsView = null;
     _likedTrackIdsView = null;
     _radioStationsView = null;
+  }
+
+  String _canonicalPathKey(String path) {
+    final trimmed = path.trim();
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+    final normalized = p.normalize(trimmed);
+    return PersistentBinaryStorage.isWindows
+        ? normalized.toLowerCase()
+        : normalized;
   }
 
   void _sortRadioStations() {

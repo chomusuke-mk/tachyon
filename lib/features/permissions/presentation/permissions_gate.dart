@@ -34,16 +34,30 @@ class PermissionsGate extends StatefulWidget {
 
 class _PermissionsGateState extends State<PermissionsGate>
     with WidgetsBindingObserver {
-  late bool _allGranted = widget.initiallyGranted;
+  late bool _enteredShell = widget.initiallyGranted;
   final Map<AppPermission, bool> _granted = {};
   final Map<AppPermission, bool> _permanentlyDenied = {};
+  bool _showVideoPermission = false;
   bool _busy = false;
+  bool _completing = false;
+
+  List<AppPermission> get _visiblePermissions => [
+    AppPermission.music,
+    if (_showVideoPermission) AppPermission.video,
+  ];
+
+  bool get _requiredGranted => AppPermission.values
+      .where((p) => p.isRequired)
+      .every((p) => _granted[p] ?? false);
+
+  bool get _allVisibleGranted =>
+      _visiblePermissions.every((p) => _granted[p] ?? false);
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (!_allGranted) _refresh();
+    if (!_enteredShell) _refresh();
   }
 
   @override
@@ -54,32 +68,41 @@ class _PermissionsGateState extends State<PermissionsGate>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && !_allGranted) _refresh();
+    if (state == AppLifecycleState.resumed && !_enteredShell) _refresh();
   }
 
   Future<void> _refresh() async {
-    for (final permission in AppPermission.values) {
-      _granted[permission] = await PermissionUtils.isGranted(permission);
-      _permanentlyDenied[permission] = !_granted[permission]!
+    _showVideoPermission =
+        await PermissionUtils.isSeparateVideoPermissionSupported();
+    for (final permission in _visiblePermissions) {
+      final isGranted = await PermissionUtils.isGranted(permission);
+      _granted[permission] = isGranted;
+      _permanentlyDenied[permission] = !isGranted
           ? await PermissionUtils.isPermanentlyDenied(permission)
           : false;
     }
     if (!mounted) return;
-    if (_granted.values.every((g) => g)) {
-      await _onAllGranted();
+    if (_allVisibleGranted) {
+      await _completeAndEnter();
     } else {
       setState(() {});
     }
   }
 
-  Future<void> _onAllGranted() async {
-    final settings = context.read<SettingsController>();
-    final library = context.read<LibraryController>();
-    await settings.ensureDefaultMusicDirectory();
-    if (!mounted) return;
-    widget.onGranted?.call();
-    setState(() => _allGranted = true);
-    library.loadLibrary(autoScan: true);
+  Future<void> _completeAndEnter() async {
+    if (_enteredShell || _completing) return;
+    _completing = true;
+    try {
+      final settings = context.read<SettingsController>();
+      final library = context.read<LibraryController>();
+      await settings.ensureDefaultMusicDirectory();
+      if (!mounted) return;
+      widget.onGranted?.call();
+      setState(() => _enteredShell = true);
+      library.loadLibrary(autoScan: true);
+    } finally {
+      _completing = false;
+    }
   }
 
   Future<void> _onAction(AppPermission permission) async {
@@ -90,16 +113,18 @@ class _PermissionsGateState extends State<PermissionsGate>
         await PermissionUtils.openSettings();
       } else {
         await PermissionUtils.request(permission);
-        await _refresh();
       }
     } finally {
       _busy = false;
+    }
+    if (mounted) {
+      await _refresh();
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_allGranted) return widget.child;
+    if (_enteredShell) return widget.child;
 
     final strings = context.watch<LocaleController>().localeStrings;
     final scheme = Theme.of(context).colorScheme;
@@ -153,6 +178,7 @@ class _PermissionsGateState extends State<PermissionsGate>
                   ),
                   const SizedBox(height: 32),
                   _PermissionCard(
+                    key: const Key('perm_card_music'),
                     icon: Icons.audio_file_rounded,
                     title: strings.permMusicTitle,
                     description: strings.permMusicDesc,
@@ -161,6 +187,30 @@ class _PermissionsGateState extends State<PermissionsGate>
                         _permanentlyDenied[AppPermission.music] ?? false,
                     onPressed: () => _onAction(AppPermission.music),
                   ),
+                  if (_showVideoPermission) ...[
+                    const SizedBox(height: 12),
+                    _PermissionCard(
+                      key: const Key('perm_card_video'),
+                      icon: Icons.video_file_rounded,
+                      title: strings.permVideoTitle,
+                      description: strings.permVideoDesc,
+                      isOptional: true,
+                      granted: _granted[AppPermission.video] ?? false,
+                      permanentlyDenied:
+                          _permanentlyDenied[AppPermission.video] ?? false,
+                      onPressed: () => _onAction(AppPermission.video),
+                    ),
+                    const SizedBox(height: 24),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        key: const Key('perm_btn_continue'),
+                        onPressed:
+                            _requiredGranted && !_busy ? _completeAndEnter : null,
+                        child: Text(strings.permContinue),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -175,14 +225,17 @@ class _PermissionCard extends StatelessWidget {
   final IconData icon;
   final String title;
   final String description;
+  final bool isOptional;
   final bool granted;
   final bool permanentlyDenied;
   final VoidCallback onPressed;
 
   const _PermissionCard({
+    super.key,
     required this.icon,
     required this.title,
     required this.description,
+    this.isOptional = false,
     required this.granted,
     required this.permanentlyDenied,
     required this.onPressed,
@@ -223,11 +276,37 @@ class _PermissionCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        title,
-                        style: textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              title,
+                              style: textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          if (isOptional) ...[
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: scheme.secondaryContainer,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                strings.permOptionalBadge,
+                                style: textTheme.labelSmall?.copyWith(
+                                  color: scheme.onSecondaryContainer,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                       const SizedBox(height: 2),
                       Text(

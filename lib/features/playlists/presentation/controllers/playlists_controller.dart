@@ -260,9 +260,9 @@ class PlaylistsController extends ChangeNotifier {
     }
   }
 
-  /// Toggles the liked state of [track] when its ID is non-null.
+  /// Toggles the liked state of [track] when it is persisted in the library.
   Future<void> toggleLikeTrack(Track track) async {
-    if (track.id == null) return;
+    if (!track.isPersisted) return;
     await toggleLike(track.id!);
   }
 

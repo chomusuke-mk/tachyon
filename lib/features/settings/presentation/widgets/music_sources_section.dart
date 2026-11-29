@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:tachyon/core/constants/app_defaults.dart';
 import 'package:tachyon/core/metadata/metadata_utils.dart';
 import 'package:tachyon/core/platform/file_picker_service.dart';
+import 'package:tachyon/core/platform/permission_utils.dart';
 import 'package:tachyon/features/library/presentation/controllers/library_controller.dart';
 import 'package:tachyon/features/locales/domain/locale.dart';
 import 'package:tachyon/features/settings/presentation/controllers/settings_controller.dart';
@@ -481,7 +482,219 @@ class MusicSourcesSection extends StatelessWidget {
               ),
             ],
           ),
+          _OptionalVideoPermissionCard(strings: strings),
         ],
+      ),
+    );
+  }
+}
+
+class _OptionalVideoPermissionCard extends StatefulWidget {
+  final AppStringKey strings;
+
+  const _OptionalVideoPermissionCard({required this.strings});
+
+  @override
+  State<_OptionalVideoPermissionCard> createState() =>
+      _OptionalVideoPermissionCardState();
+}
+
+class _OptionalVideoPermissionCardState
+    extends State<_OptionalVideoPermissionCard>
+    with WidgetsBindingObserver {
+  bool _supported = false;
+  bool _granted = false;
+  bool _permanentlyDenied = false;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (PermissionUtils.isRuntimeRequired) {
+      WidgetsBinding.instance.addObserver(this);
+      _refreshStatus(scanOnNewlyGranted: false);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (PermissionUtils.isRuntimeRequired) {
+      WidgetsBinding.instance.removeObserver(this);
+    }
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        PermissionUtils.isRuntimeRequired) {
+      _refreshStatus(scanOnNewlyGranted: true);
+    }
+  }
+
+  Future<void> _refreshStatus({required bool scanOnNewlyGranted}) async {
+    final supported =
+        await PermissionUtils.isSeparateVideoPermissionSupported();
+    if (!mounted) return;
+    if (!supported) {
+      if (_supported) {
+        setState(() => _supported = false);
+      }
+      return;
+    }
+
+    final prevGranted = _granted;
+    final granted = await PermissionUtils.isGranted(AppPermission.video);
+    final permanentlyDenied = !granted
+        ? await PermissionUtils.isPermanentlyDenied(AppPermission.video)
+        : false;
+    if (!mounted) return;
+
+    setState(() {
+      _supported = true;
+      _granted = granted;
+      _permanentlyDenied = permanentlyDenied;
+    });
+
+    if (scanOnNewlyGranted && !prevGranted && granted) {
+      Provider.of<LibraryController?>(context, listen: false)?.scanDirectories();
+    }
+  }
+
+  Future<void> _onGrantPressed() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      if (_permanentlyDenied) {
+        await PermissionUtils.openSettings();
+      } else {
+        await PermissionUtils.request(AppPermission.video);
+      }
+    } finally {
+      _busy = false;
+    }
+    await _refreshStatus(scanOnNewlyGranted: true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_supported) return const SizedBox.shrink();
+
+    final strings = widget.strings;
+    final colorScheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Container(
+        key: const Key('settings_optional_video_permission'),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.35),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: _granted
+                ? colorScheme.primary.withValues(alpha: 0.4)
+                : colorScheme.outlineVariant.withValues(alpha: 0.25),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.video_file_rounded,
+                  color: colorScheme.secondary,
+                  size: 22,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              strings.permVideoTitle,
+                              style: textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colorScheme.secondaryContainer,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              strings.permOptionalBadge,
+                              style: textTheme.labelSmall?.copyWith(
+                                color: colorScheme.onSecondaryContainer,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        strings.permVideoDesc,
+                        style: textTheme.bodySmall?.copyWith(
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            if (_permanentlyDenied && !_granted) ...[
+              const SizedBox(height: 8),
+              Text(
+                strings.permDeniedHint,
+                style: textTheme.bodySmall?.copyWith(color: colorScheme.error),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerRight,
+              child: _granted
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.check_circle_rounded,
+                          size: 18,
+                          color: colorScheme.primary,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          strings.permGranted,
+                          style: textTheme.labelLarge?.copyWith(
+                            color: colorScheme.primary,
+                          ),
+                        ),
+                      ],
+                    )
+                  : FilledButton.tonal(
+                      key: const Key('btn_grant_video_permission'),
+                      onPressed: _busy ? null : _onGrantPressed,
+                      child: Text(
+                        _permanentlyDenied
+                            ? strings.permOpenSettings
+                            : strings.permGrantAccess,
+                      ),
+                    ),
+            ),
+          ],
+        ),
       ),
     );
   }

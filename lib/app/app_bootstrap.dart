@@ -22,7 +22,9 @@ import 'package:tachyon/core/logging/app_logger.dart';
 import 'package:tachyon/core/lyrics/lyrics_manager.dart';
 import 'package:tachyon/core/metadata/metadata_service.dart';
 import 'package:tachyon/core/metadata/metadata_utils.dart';
+import 'package:tachyon/core/platform/external_open_bridge.dart';
 import 'package:tachyon/core/platform/permission_utils.dart';
+import 'package:tachyon/core/playback/external_open_coordinator.dart';
 import 'package:tachyon/core/playback/playback_controller.dart';
 import 'package:tachyon/core/playback/system_media_service.dart';
 import 'package:tachyon/core/store/library_store.dart';
@@ -42,7 +44,11 @@ abstract final class AppBootstrap {
   static const _log = ScopedLogger('Bootstrap');
 
   /// Initializes all application dependencies and launches the Flutter UI.
-  static Future<void> run() async {
+  ///
+  /// Any local file paths, URIs, or audio links passed via [args] or queued
+  /// by native OS "Open with..." handlers are resolved and played immediately
+  /// after startup.
+  static Future<void> run([List<String> args = const []]) async {
     WidgetsFlutterBinding.ensureInitialized();
     const buildMode = kReleaseMode
         ? 'release'
@@ -50,6 +56,7 @@ abstract final class AppBootstrap {
     _log.i(
       'Starting Tachyon (buildMode=$buildMode, isWeb=$kIsWeb, '
       'platform=${defaultTargetPlatform.name}, '
+      'argsCount=${args.length}, '
       'logLevel=${AppLogger.minLevel.label}, '
       'envTachyonLogLevel="${AppLogger.envLogLevel}")',
     );
@@ -163,8 +170,8 @@ abstract final class AppBootstrap {
       }
     });
 
-    final permissionsGranted = await PermissionUtils.areAllGranted();
-    _log.d('Runtime permissions granted=$permissionsGranted');
+    final permissionsGranted = await PermissionUtils.areRequiredGranted();
+    _log.d('Required runtime permissions granted=$permissionsGranted');
     if (permissionsGranted) {
       await settingsController.ensureDefaultMusicDirectory();
       unawaited(libraryController.scanDirectories());
@@ -211,6 +218,21 @@ abstract final class AppBootstrap {
     );
     unawaited(radioController.init());
 
+    final externalOpenCoordinator = ExternalOpenCoordinator(
+      store: libraryStore,
+      playbackController: playbackController,
+      settingsController: settingsController,
+      metadataService: metadataService,
+      playlistsController: playlistsController,
+      lifecycleController: lifecycleController,
+    );
+    final externalOpenBridge = ExternalOpenBridge();
+    final nativeInitialFiles = await externalOpenBridge.initialize(
+      onFilesOpened: (paths) =>
+          externalOpenCoordinator.openPaths(paths, bringToForeground: true),
+    );
+    final startupFiles = <String>[...args, ...nativeInitialFiles];
+
     runApp(
       MultiProvider(
         providers: [
@@ -221,6 +243,10 @@ abstract final class AppBootstrap {
           Provider<SystemMediaService>.value(value: systemMediaService),
           Provider<WindowControlBridge>.value(value: windowBridge),
           Provider<DesktopTrayService>.value(value: desktopTrayService),
+          Provider<ExternalOpenBridge>.value(value: externalOpenBridge),
+          Provider<ExternalOpenCoordinator>.value(
+            value: externalOpenCoordinator,
+          ),
           ChangeNotifierProvider<AppLifecycleController>.value(
             value: lifecycleController,
           ),
@@ -255,6 +281,10 @@ abstract final class AppBootstrap {
       _log.d('First frame rendered: triggering aggressive post-startup memory trim');
       MemoryOptimizer.trim(level: MemoryTrimLevel.aggressive);
       MemoryOptimizer.startPeriodicTrimmer();
+      if (startupFiles.isNotEmpty) {
+        _log.d('Opening ${startupFiles.length} startup external file(s)');
+        unawaited(externalOpenCoordinator.openPaths(startupFiles));
+      }
     });
   }
 }

@@ -5,7 +5,7 @@ publish_to: "none"
 version: 0.1.0+1
 
 environment:
-  sdk: ^3.13.3
+  sdk: ^3.14.0
 
 dependencies:
   flutter:
@@ -51,7 +51,7 @@ flutter:
     - i18n/
 
 flutter_launcher_icons:
-  image_path: "assets/icon/icon.webp"
+  image_path: "pictures/icon.webp"
   android: true
   ios:
     generate: true
@@ -64,4 +64,4 @@ flutter_launcher_icons:
     generate: true
   linux:
     generate: true
-    image_path: "assets/icon/icon.webp"
+    image_path: "pictures/icon.webp"

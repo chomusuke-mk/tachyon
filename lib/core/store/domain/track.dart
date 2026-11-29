@@ -125,6 +125,12 @@ class Track implements AudioPlayable {
   @override
   bool get isStream => false;
 
+  /// Whether this track is persisted in the library database with complete metadata.
+  bool get isPersisted => id != null && id! > 0 && !isMetadataPending;
+
+  /// Whether this track is an unindexed session-only external track (`id < 0`).
+  bool get isEphemeral => id != null && id! < 0;
+
   @override
   ma.AudioSource<AudioPlayable> toAudioSource() {
     if (filePath.startsWith('http://') || filePath.startsWith('https://')) {

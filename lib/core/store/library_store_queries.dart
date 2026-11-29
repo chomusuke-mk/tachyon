@@ -5,12 +5,41 @@ mixin _LibraryStoreQueriesMixin on _LibraryStoreState {
   Track? getTrackById(int id) =>
       id < 0 ? _ephemeralTracksById[id] : _tracksById[id];
 
-  /// Returns the [Track] matching [path] in $O(1)$, or checks ephemeral tracks.
+  /// Returns the [Track] matching [path] (raw, canonicalized, or aliased), checking ephemeral tracks too.
   Track? getTrackByPath(String path) {
-    final indexed = _tracksByPath[path];
-    if (indexed != null) return indexed;
+    final direct = _tracksByPath[path];
+    if (direct != null) return direct;
+
+    final canonical = _canonicalPathKey(path);
+    final aliased = _pathAliases[path] ?? _pathAliases[canonical];
+    if (aliased != null) {
+      final resolved =
+          _tracksByPath[aliased] ??
+          _tracksByNormalizedPath[_canonicalPathKey(aliased)];
+      if (resolved != null) return resolved;
+    }
+
+    final normalizedMatch = _tracksByNormalizedPath[canonical];
+    if (normalizedMatch != null) return normalizedMatch;
+
     for (final t in _ephemeralTracksById.values) {
-      if (t.filePath == path) return t;
+      if (t.filePath == path || _canonicalPathKey(t.filePath) == canonical) {
+        return t;
+      }
+    }
+    return null;
+  }
+
+  /// Returns the persisted library [Track] matching [path], ignoring provisional and ephemeral entries.
+  Track? getPersistedTrackByPath(String path) {
+    final canonical = _canonicalPathKey(path);
+    final aliased = _pathAliases[path] ?? _pathAliases[canonical];
+    final lookup = aliased ?? path;
+    final candidate =
+        _tracksByPath[lookup] ??
+        _tracksByNormalizedPath[_canonicalPathKey(lookup)];
+    if (candidate != null && candidate.isPersisted) {
+      return candidate;
     }
     return null;
   }

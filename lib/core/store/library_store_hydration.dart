@@ -12,6 +12,7 @@ mixin _LibraryStoreHydrationMixin on _LibraryStoreState {
     _pendingDiscoveredByPath.clear();
     _tracksById.clear();
     _tracksByPath.clear();
+    _tracksByNormalizedPath.clear();
     _tracksByDirectory.clear();
     _albumsById.clear();
     _artistsById.clear();
@@ -237,6 +238,7 @@ mixin _LibraryStoreHydrationMixin on _LibraryStoreState {
 
       _tracksById[rawTrack.id] = track;
       _tracksByPath[rawTrack.filePath] = track;
+      _tracksByNormalizedPath[_canonicalPathKey(rawTrack.filePath)] = track;
       final trackDir = p.normalize(p.dirname(rawTrack.filePath));
       _tracksByDirectory.putIfAbsent(trackDir, () => []).add(track);
       _allTracks.add(track);
@@ -316,6 +318,12 @@ mixin _LibraryStoreHydrationMixin on _LibraryStoreState {
         ..addAll(radioStations);
       _sortRadioStations();
     }
+
+    _ephemeralTracksById.removeWhere(
+      (_, eph) =>
+          _tracksByPath.containsKey(eph.filePath) ||
+          _tracksByNormalizedPath.containsKey(_canonicalPathKey(eph.filePath)),
+    );
 
     _isHydrated = true;
     _log.d(

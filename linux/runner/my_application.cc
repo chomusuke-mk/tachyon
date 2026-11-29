@@ -155,6 +155,9 @@ struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
   FlMethodChannel* window_state_channel;
+  FlMethodChannel* external_open_channel;
+  GPtrArray* pending_external_files;
+  gboolean external_open_ready;
   GtkWindow* window;
   FlView* view;
   GtkHeaderBar* header_bar;
@@ -606,6 +609,73 @@ static void window_state_method_call_cb(FlMethodChannel* channel,
   }
 }
 
+static void external_open_method_call_cb(FlMethodChannel* channel,
+                                         FlMethodCall* method_call,
+                                         gpointer user_data) {
+  (void)channel;
+  MyApplication* self = MY_APPLICATION(user_data);
+  const gchar* method = fl_method_call_get_name(method_call);
+
+  native_log(kNativeLogDebug, "MethodCall Dart -> external_open: %s",
+             method != nullptr ? method : "<null>");
+
+  if (g_strcmp0(method, "getInitialFiles") == 0) {
+    self->external_open_ready = TRUE;
+    g_autoptr(FlValue) result = fl_value_new_list();
+    if (self->pending_external_files != nullptr &&
+        self->pending_external_files->len > 0) {
+      for (guint i = 0; i < self->pending_external_files->len; ++i) {
+        const gchar* path = static_cast<const gchar*>(
+            g_ptr_array_index(self->pending_external_files, i));
+        if (path != nullptr && path[0] != '\0') {
+          fl_value_append_take(result, fl_value_new_string(path));
+        }
+      }
+      g_ptr_array_set_size(self->pending_external_files, 0);
+    }
+    fl_method_call_respond_success(method_call, result, nullptr);
+  } else {
+    fl_method_call_respond_not_implemented(method_call, nullptr);
+  }
+}
+
+static void emit_external_files_opened(MyApplication* self, GPtrArray* paths) {
+  if (paths == nullptr || paths->len == 0) {
+    return;
+  }
+
+  if (self->external_open_ready && self->external_open_channel != nullptr) {
+    g_autoptr(FlValue) args = fl_value_new_list();
+    for (guint i = 0; i < paths->len; ++i) {
+      const gchar* path =
+          static_cast<const gchar*>(g_ptr_array_index(paths, i));
+      if (path != nullptr && path[0] != '\0') {
+        fl_value_append_take(args, fl_value_new_string(path));
+      }
+    }
+    native_log(kNativeLogInfo,
+               "Forwarding %u external file(s) to running Dart instance",
+               paths->len);
+    fl_method_channel_invoke_method(self->external_open_channel,
+                                    "onExternalFilesOpened", args, nullptr,
+                                    nullptr, nullptr);
+    return;
+  }
+
+  if (self->pending_external_files == nullptr) {
+    self->pending_external_files = g_ptr_array_new_with_free_func(g_free);
+  }
+  for (guint i = 0; i < paths->len; ++i) {
+    const gchar* path = static_cast<const gchar*>(g_ptr_array_index(paths, i));
+    if (path != nullptr && path[0] != '\0') {
+      g_ptr_array_add(self->pending_external_files, g_strdup(path));
+    }
+  }
+  native_log(kNativeLogDebug,
+             "Queued %u external file(s) awaiting Dart external_open channel",
+             paths->len);
+}
+
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
   int trim_res = 0;
@@ -763,31 +833,83 @@ static void my_application_activate(GApplication* application) {
   fl_method_channel_set_method_call_handler(
       self->window_state_channel, window_state_method_call_cb, self, nullptr);
 
+  self->external_open_channel = fl_method_channel_new(
+      messenger, "dev.chomusuke.tachyon/external_open", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      self->external_open_channel, external_open_method_call_cb, self, nullptr);
+
   hook_header_bar_minimize_button(self);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
-// Implements GApplication::local_command_line.
-static gboolean my_application_local_command_line(GApplication* application,
-                                                  gchar*** arguments,
-                                                  int* exit_status) {
-  MyApplication* self = MY_APPLICATION(application);
-  self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
+static gchar* resolve_command_line_arg(GApplicationCommandLine* command_line,
+                                       const gchar* raw_arg) {
+  if (raw_arg == nullptr || raw_arg[0] == '\0') {
+    return nullptr;
+  }
+  if (raw_arg[0] == '-' || g_str_has_prefix(raw_arg, "http://") ||
+      g_str_has_prefix(raw_arg, "https://")) {
+    return g_strdup(raw_arg);
+  }
+  g_autoptr(GFile) file =
+      g_application_command_line_create_file_for_arg(command_line, raw_arg);
+  if (file != nullptr) {
+    g_autofree gchar* local_path = g_file_get_path(file);
+    if (local_path != nullptr && local_path[0] != '\0') {
+      return g_strdup(local_path);
+    }
+  }
+  return g_strdup(raw_arg);
+}
 
-  g_autoptr(GError) error = nullptr;
-  if (!g_application_register(application, nullptr, &error)) {
-    native_log(kNativeLogError, "Failed to register GApplication: %s",
-               error != nullptr ? error->message : "<unknown>");
-    g_warning("Failed to register: %s", error->message);
-    *exit_status = 1;
-    return TRUE;
+// Implements GApplication::command_line for both initial launch and remote
+// single-instance invocations.
+static int my_application_command_line(GApplication* application,
+                                       GApplicationCommandLine* command_line) {
+  MyApplication* self = MY_APPLICATION(application);
+  gint argc = 0;
+  gchar** argv = g_application_command_line_get_arguments(command_line, &argc);
+  const gboolean is_remote = g_application_command_line_get_is_remote(command_line);
+
+  native_log(kNativeLogInfo,
+             "my_application_command_line: argc=%d isRemote=%s hasWindow=%s",
+             argc, bool_str(is_remote), bool_str(self->window != nullptr));
+
+  GPtrArray* resolved_files = g_ptr_array_new_with_free_func(g_free);
+  GPtrArray* startup_args = g_ptr_array_new();
+  if (argv != nullptr) {
+    for (gint i = 1; i < argc; ++i) {
+      gchar* resolved = resolve_command_line_arg(command_line, argv[i]);
+      if (resolved == nullptr) continue;
+      if (self->window == nullptr) {
+        g_ptr_array_add(startup_args, resolved);
+      } else {
+        if (resolved[0] != '-') {
+          g_ptr_array_add(resolved_files, resolved);
+        } else {
+          g_free(resolved);
+        }
+      }
+    }
+    g_strfreev(argv);
   }
 
-  g_application_activate(application);
-  *exit_status = 0;
+  if (self->window == nullptr) {
+    g_ptr_array_add(startup_args, nullptr);
+    g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+    self->dart_entrypoint_arguments =
+        reinterpret_cast<gchar**>(g_ptr_array_free(startup_args, FALSE));
+    g_ptr_array_unref(resolved_files);
+    my_application_activate(application);
+  } else {
+    g_ptr_array_free(startup_args, TRUE);
+    my_application_activate(application);
+    emit_external_files_opened(self, resolved_files);
+    g_ptr_array_unref(resolved_files);
+  }
 
-  return TRUE;
+  return 0;
 }
 
 // Implements GApplication::startup.
@@ -809,6 +931,8 @@ static void my_application_dispose(GObject* object) {
   native_log(kNativeLogDebug, "my_application_dispose");
   release_app_hold_if_needed(self);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_pointer(&self->pending_external_files, g_ptr_array_unref);
+  g_clear_object(&self->external_open_channel);
   g_clear_object(&self->window_state_channel);
   self->window = nullptr;
   self->view = nullptr;
@@ -819,19 +943,22 @@ static void my_application_dispose(GObject* object) {
 
 static void my_application_class_init(MyApplicationClass* klass) {
   G_APPLICATION_CLASS(klass)->activate = my_application_activate;
-  G_APPLICATION_CLASS(klass)->local_command_line =
-      my_application_local_command_line;
+  G_APPLICATION_CLASS(klass)->command_line = my_application_command_line;
   G_APPLICATION_CLASS(klass)->startup = my_application_startup;
   G_APPLICATION_CLASS(klass)->shutdown = my_application_shutdown;
   G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
 }
 
-static void my_application_init(MyApplication* self) {}
+static void my_application_init(MyApplication* self) {
+  self->pending_external_files = g_ptr_array_new_with_free_func(g_free);
+  self->external_open_ready = FALSE;
+}
 
 MyApplication* my_application_new() {
   g_set_prgname(APPLICATION_ID);
 
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID, "flags",
-                                     G_APPLICATION_NON_UNIQUE, nullptr));
+                                     G_APPLICATION_HANDLES_COMMAND_LINE,
+                                     nullptr));
 }

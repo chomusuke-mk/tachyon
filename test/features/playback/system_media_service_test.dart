@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:audio_service/audio_service.dart' as as_lib;
@@ -282,6 +283,176 @@ void main() {
 
       await mpris.pause();
       expect(controller.pauseCount, equals(1));
+    });
+
+    test('LinuxMprisBridge sanitizes negative ephemeral and null track IDs into valid D-Bus object paths and falls back duration', () async {
+      final mpris = LinuxMprisBridge(
+        handler: handler,
+        playbackController: controller,
+      );
+
+      const ephemeralNegOne = Track(
+        id: -1,
+        filePath: '/tmp/Coméntale_24_.opus',
+        title: 'Coméntale',
+        durationMs: 0,
+        fileSize: 0,
+        modifiedAt: 1,
+        artists: [Artist(name: 'Akon'), Artist(name: 'Ozuna')],
+      );
+      controller.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [ephemeralNegOne.toAudioSource()],
+          isPlaying: true,
+          duration: const Duration(seconds: 205),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      var meta = mpris.metadata.asStringVariantDict();
+      var trackPath = meta['mpris:trackid']?.asObjectPath().value;
+      expect(trackPath, equals('/org/mpris/MediaPlayer2/Track/e_1'));
+      expect(trackPath, isNot(contains('-')));
+      expect(() => DBusObjectPath(trackPath!), returnsNormally);
+      expect(
+        meta['mpris:length']?.asInt64(),
+        equals(const Duration(seconds: 205).inMicroseconds),
+      );
+
+      const ephemeralNegFortyTwo = Track(
+        id: -42,
+        filePath: '/tmp/another.opus',
+        title: 'Another',
+        durationMs: 120000,
+        fileSize: 0,
+        modifiedAt: 1,
+      );
+      controller.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [ephemeralNegFortyTwo.toAudioSource()],
+          isPlaying: true,
+          duration: const Duration(seconds: 120),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      meta = mpris.metadata.asStringVariantDict();
+      trackPath = meta['mpris:trackid']?.asObjectPath().value;
+      expect(trackPath, equals('/org/mpris/MediaPlayer2/Track/e_42'));
+      expect(() => DBusObjectPath(trackPath!), returnsNormally);
+
+      const pendingNullId = Track(
+        id: null,
+        filePath: '/music/pending.flac',
+        title: 'Pending',
+        durationMs: 0,
+        fileSize: 1000,
+        modifiedAt: 1,
+        isMetadataPending: true,
+      );
+      controller.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [pendingNullId.toAudioSource()],
+          isPlaying: true,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      meta = mpris.metadata.asStringVariantDict();
+      trackPath = meta['mpris:trackid']?.asObjectPath().value;
+      expect(
+        trackPath,
+        matches(RegExp(r'^/org/mpris/MediaPlayer2/Track/p_\d+$')),
+      );
+      expect(() => DBusObjectPath(trackPath!), returnsNormally);
+
+      const persistedTrack = Track(
+        id: 10,
+        filePath: '/music/saved.mp3',
+        title: 'Saved',
+        durationMs: 90000,
+        fileSize: 2000,
+        modifiedAt: 1,
+      );
+      controller.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [persistedTrack.toAudioSource()],
+          isPlaying: true,
+          duration: const Duration(seconds: 90),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      meta = mpris.metadata.asStringVariantDict();
+      trackPath = meta['mpris:trackid']?.asObjectPath().value;
+      expect(trackPath, equals('/org/mpris/MediaPlayer2/Track/t_10'));
+    });
+
+    test('LinuxMprisBridge emits D-Bus signals for negative-ID ephemeral tracks without DBusClosedException', () async {
+      if (!Platform.isLinux) return;
+
+      final uncaughtErrors = <Object>[];
+      await runZonedGuarded(
+        () async {
+          final mpris = LinuxMprisBridge(
+            handler: handler,
+            playbackController: controller,
+            metadataDebounceDuration: const Duration(milliseconds: 20),
+            stateCoalesceDuration: const Duration(milliseconds: 5),
+          );
+          addTearDown(mpris.dispose);
+
+          await mpris.initialize();
+          expect(mpris.registeredBusName, isNotNull);
+
+          const ephemeralTrack = Track(
+            id: -1,
+            filePath: '/tmp/Coméntale_24_.opus',
+            title: 'Coméntale',
+            durationMs: 0,
+            fileSize: 0,
+            modifiedAt: 1,
+            artists: [Artist(name: 'Akon'), Artist(name: 'Ozuna')],
+          );
+          controller.emitPlaybackState(
+            PlaybackState(
+              currentIndex: 0,
+              queue: [ephemeralTrack.toAudioSource()],
+              isPlaying: true,
+              duration: const Duration(seconds: 190),
+            ),
+          );
+          await Future<void>.delayed(Duration.zero);
+          await mpris.flushPendingSignalsForTest();
+
+          const secondTrack = Track(
+            id: -2,
+            filePath: '/tmp/second.opus',
+            title: 'Second External',
+            durationMs: 180000,
+            fileSize: 0,
+            modifiedAt: 2,
+          );
+          controller.emitPlaybackState(
+            PlaybackState(
+              currentIndex: 0,
+              queue: [secondTrack.toAudioSource()],
+              isPlaying: true,
+              duration: const Duration(seconds: 180),
+            ),
+          );
+          await Future<void>.delayed(Duration.zero);
+          await mpris.flushPendingSignalsForTest();
+
+          expect(mpris.emittedSignalCount, greaterThanOrEqualTo(2));
+        },
+        (error, _) {
+          uncaughtErrors.add(error);
+        },
+      );
+
+      expect(uncaughtErrors, isEmpty);
     });
 
     test('TachyonMprisObject returns full property maps via getAllProperties', () async {

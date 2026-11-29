@@ -227,6 +227,36 @@ abstract final class PersistentBinaryStorage {
   /// No-op on native platforms where [uriOrPath] is not managed in browser OPFS.
   static Future<void> removeWebAudioFile(String uriOrPath) async {}
 
+  /// Copies a temporary opened audio file from the `opened_audio_cache` folder
+  /// into persistent application support storage so it survives cache clears.
+  ///
+  /// Returns [filePath] unchanged if it does not reside inside `opened_audio_cache`
+  /// or if the source file does not exist.
+  static Future<String> promoteOpenedAudioCacheFile(String filePath) async {
+    final clean = filePath.trim();
+    if (clean.isEmpty) return clean;
+    final segments = p.split(p.normalize(clean));
+    if (!segments.contains('opened_audio_cache')) {
+      return clean;
+    }
+
+    final sourceFile = io.File(clean);
+    if (!await sourceFile.exists()) return clean;
+
+    final supportDir = await getApplicationSupportDirectory();
+    final openedDir = io.Directory(p.join(supportDir.path, 'opened_audio'));
+    if (!await openedDir.exists()) {
+      await openedDir.create(recursive: true);
+    }
+
+    final targetPath = p.join(openedDir.path, p.basename(clean));
+    final targetFile = io.File(targetPath);
+    if (!await targetFile.exists() || await targetFile.length() <= 0) {
+      await sourceFile.copy(targetPath);
+    }
+    return targetFile.path;
+  }
+
   /// Saves custom background [bytes] under a sanitized [fileName] and returns its path.
   static Future<String?> saveCustomBackgroundBytes(
     String fileName,

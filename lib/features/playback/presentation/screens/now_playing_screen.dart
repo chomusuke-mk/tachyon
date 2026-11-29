@@ -6,9 +6,11 @@ import 'package:tachyon/core/constants/app_defaults.dart';
 import 'package:tachyon/core/lifecycle/app_lifecycle_controller.dart';
 import 'package:tachyon/core/logging/app_logger.dart';
 import 'package:tachyon/core/playback/domain/radio_station.dart';
+import 'package:tachyon/core/playback/external_open_coordinator.dart';
 import 'package:tachyon/core/playback/playback_controller.dart';
 import 'package:tachyon/core/store/library_store.dart';
 import 'package:tachyon/core/store/domain/track.dart';
+import 'package:tachyon/features/locales/domain/locale.dart';
 import 'package:tachyon/features/locales/presentation/controllers/locale_controller.dart';
 import 'package:tachyon/features/playlists/presentation/controllers/playlists_controller.dart';
 import 'package:tachyon/features/settings/data/settings_repository.dart';
@@ -167,16 +169,35 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     }
   }
 
-  Future<void> _toggleLike() async {
+  Future<void> _toggleLike(AppStringKey strings) async {
     final playback = context.read<PlaybackController>();
     final currentPlayable = playback.currentPlayable;
     if (currentPlayable == null) return;
 
     try {
-      if (currentPlayable is Track && currentPlayable.id != null) {
-        final playlists = context.read<PlaylistsController?>();
-        if (playlists != null) {
-          await playlists.toggleLike(currentPlayable.id!);
+      if (currentPlayable is Track) {
+        if (currentPlayable.isPersisted) {
+          final playlists = context.read<PlaylistsController?>();
+          if (playlists != null) {
+            await playlists.toggleLike(currentPlayable.id!);
+          }
+        } else if (currentPlayable.isEphemeral) {
+          final coordinator = Provider.of<ExternalOpenCoordinator?>(
+            context,
+            listen: false,
+          );
+          if (coordinator != null) {
+            final promoted = await coordinator
+                .promoteExternalTrackToLibraryAndLike(currentPlayable);
+            if (promoted != null && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(strings.trAddedToMusicSources),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            }
+          }
         }
       } else if (currentPlayable is RadioStation) {
         final store = context.read<LibraryStore?>();
@@ -427,7 +448,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                     child: LyricsView(
                       key: const ValueKey('lyrics_view'),
                       filePath: currentTrack.filePath,
-                      trackId: currentTrack.id,
+                      trackId: currentTrack.isPersisted
+                          ? currentTrack.id
+                          : null,
                       track: currentTrack,
                       onSeek: playback.seek,
                     ),
@@ -540,7 +563,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     if (currentTrack != null) {
       final trackId = currentTrack.id;
       isItemLiked = context.select<PlaylistsController?, bool>(
-        (p) => trackId != null && (p?.isTrackLiked(trackId) ?? false),
+        (p) =>
+            trackId != null &&
+            trackId > 0 &&
+            (p?.isTrackLiked(trackId) ?? false),
       );
       isRadioInLibrary = false;
     } else if (currentRadio != null) {
@@ -591,9 +617,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             isRadio: currentRadio != null,
             isItemLiked: isItemLiked,
             isRadioInLibrary: isRadioInLibrary,
-            hasTrack: currentTrack != null,
+            hasTrack: currentTrack != null && currentTrack.isPersisted,
             onToggleMute: () => _toggleMute(playback),
-            onToggleLike: _toggleLike,
+            onToggleLike: () => _toggleLike(strings),
             onSecondaryAction: currentRadio != null
                 ? () async {
                     final store = context.read<LibraryStore?>();
@@ -609,7 +635,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                       }
                     }
                   }
-                : (currentTrack != null
+                : (currentTrack != null && currentTrack.isPersisted
                       ? () => TrackActionHelper.showAddToPlaylistDialog(
                           context,
                           currentTrack,
@@ -728,7 +754,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             return LyricsView(
               key: const ValueKey('lyrics_view'),
               filePath: currentTrack.filePath,
-              trackId: currentTrack.id,
+              trackId: currentTrack.isPersisted ? currentTrack.id : null,
               track: currentTrack,
               onSeek: playback.seek,
             );

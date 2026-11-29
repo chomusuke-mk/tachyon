@@ -136,6 +136,8 @@
   "tr_added_to_playlist": "Added to {name}",
   "tr_more_actions": "More actions",
   "tr_shuffle_all": "Shuffle all tracks",
+  "tr_open_files": "Open audio files",
+  "tr_added_to_music_sources": "Added to music sources and Liked Songs",
   // --- al_: Albums Screen & Detail View ------------------------------------
   "al_title": "Albums",
   "al_search_hint": "Search albums...",
@@ -272,6 +274,9 @@
   "perm_subtitle": "Tachyon needs a couple of permissions to play your music.",
   "perm_music_title": "Music library",
   "perm_music_desc": "Read the audio files stored on your device.",
+  "perm_video_title": "Video files",
+  "perm_video_desc": "Read audio tracks from video files like MKV or WebM stored on your device.",
+  "perm_optional_badge": "Optional",
   "perm_granted": "Allowed",
   "perm_grant_access": "Allow",
   "perm_open_settings": "Open settings",

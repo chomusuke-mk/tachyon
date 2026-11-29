@@ -1,9 +1,14 @@
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:tachyon/core/logging/app_logger.dart';
 
 /// Service for opening native file and directory picker dialogs.
 abstract final class FilePickerService {
   static const _log = ScopedLogger('FilePicker');
+
+  /// Optional test hook overriding [pickAudioFiles] in widget tests.
+  @visibleForTesting
+  static Future<List<String>> Function()? pickAudioFilesOverride;
 
   /// Opens the native system folder picker to select a directory.
   /// Returns the absolute path string, or null if cancelled or error.
@@ -49,6 +54,9 @@ abstract final class FilePickerService {
     String? initialDirectory,
     List<String>? allowedExtensions,
   }) async {
+    if (pickAudioFilesOverride != null) {
+      return pickAudioFilesOverride!();
+    }
     try {
       final exts = allowedExtensions
           ?.map((e) => e.startsWith('.') ? e.substring(1) : e)

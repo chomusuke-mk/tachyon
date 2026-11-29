@@ -1,5 +1,5 @@
 <p align="center">
- <img src="assets/icon/icon.webp" alt="Tachyon" width="256" />
+ <img src="pictures/icon.webp" alt="Tachyon" width="256" />
 </p>
 <h1 align="center">Tachyon Music Player 🎵⚡</h1>
 

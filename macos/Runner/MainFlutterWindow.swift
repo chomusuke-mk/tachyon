@@ -3,6 +3,9 @@ import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
   private var windowStateChannel: FlutterMethodChannel?
+  private var externalOpenChannel: FlutterMethodChannel?
+  private var pendingExternalFiles: [String] = []
+  private var externalOpenReady = false
   private var statusItem: NSStatusItem?
   private var windowObservers: [NSObjectProtocol] = []
 
@@ -35,6 +38,7 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     setupWindowStateChannel(flutterViewController)
+    setupExternalOpenChannel(flutterViewController)
     observeWindowNotifications()
 
     super.awakeFromNib()
@@ -110,6 +114,64 @@ class MainFlutterWindow: NSWindow {
       default:
         result(FlutterMethodNotImplemented)
       }
+    }
+  }
+
+  private func setupExternalOpenChannel(_ controller: FlutterViewController) {
+    let channel = FlutterMethodChannel(
+      name: "dev.chomusuke.tachyon/external_open",
+      binaryMessenger: controller.engine.binaryMessenger
+    )
+    externalOpenChannel = channel
+
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result([])
+        return
+      }
+      switch call.method {
+      case "getInitialFiles":
+        self.externalOpenReady = true
+        if let appDelegate = NSApp.delegate as? AppDelegate,
+           !appDelegate.pendingExternalFiles.isEmpty {
+          self.pendingExternalFiles.append(
+            contentsOf: appDelegate.pendingExternalFiles
+          )
+          appDelegate.pendingExternalFiles.removeAll()
+        }
+        let initial = self.pendingExternalFiles
+        self.pendingExternalFiles.removeAll()
+        result(initial)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  func handleExternalOpen(paths: [String]) {
+    let clean = paths.filter { !$0.isEmpty }
+    guard !clean.isEmpty else { return }
+
+    let wasHidden = isHiddenToTrayState
+    isHiddenToTrayState = false
+    isMinimizedState = false
+    isFocusedState = true
+    (NSApp.delegate as? AppDelegate)?.isHiddenToTray = false
+    NSApp.setActivationPolicy(.regular)
+    if isMiniaturized {
+      deminiaturize(nil)
+    }
+    makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    emitWindowStateChanged()
+    if wasHidden {
+      emitTrayAction("restore")
+    }
+
+    if externalOpenReady, let channel = externalOpenChannel {
+      channel.invokeMethod("onExternalFilesOpened", arguments: clean)
+    } else {
+      pendingExternalFiles.append(contentsOf: clean)
     }
   }
 

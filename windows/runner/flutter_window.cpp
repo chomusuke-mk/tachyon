@@ -17,6 +17,7 @@ namespace {
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kTrayCallbackMessage = WM_APP + 100;
 constexpr UINT_PTR kIdleTrimTimerId = 1001;
+constexpr ULONG_PTR kExternalOpenCopyDataId = 0x54414348;  // "TACH"
 
 constexpr UINT kMenuCmdPlayPause = 2001;
 constexpr UINT kMenuCmdNext = 2002;
@@ -94,6 +95,7 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
   SetupWindowStateChannel();
+  SetupExternalOpenChannel();
 
   // Keep subtle DWM frame shadow while letting Flutter draw the custom titlebar.
   MARGINS margins = {0, 0, 0, 1};
@@ -118,6 +120,7 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   ::KillTimer(GetHandle(), kIdleTrimTimerId);
   RemoveTrayIcon();
+  external_open_channel_.reset();
   window_state_channel_.reset();
 
   if (flutter_controller_) {
@@ -200,6 +203,59 @@ void FlutterWindow::SetupWindowStateChannel() {
           result->NotImplemented();
         }
       });
+}
+
+void FlutterWindow::SetupExternalOpenChannel() {
+  external_open_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "dev.chomusuke.tachyon/external_open",
+          &flutter::StandardMethodCodec::GetInstance());
+
+  external_open_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "getInitialFiles") {
+          external_open_ready_ = true;
+          flutter::EncodableList list;
+          for (const auto& path : pending_external_files_) {
+            if (!path.empty()) {
+              list.push_back(flutter::EncodableValue(path));
+            }
+          }
+          pending_external_files_.clear();
+          result->Success(flutter::EncodableValue(list));
+        } else {
+          result->NotImplemented();
+        }
+      });
+}
+
+void FlutterWindow::HandleExternalFilesOpened(
+    const std::vector<std::string>& paths) {
+  if (paths.empty()) return;
+
+  if (external_open_ready_ && external_open_channel_) {
+    flutter::EncodableList list;
+    for (const auto& path : paths) {
+      if (!path.empty()) {
+        list.push_back(flutter::EncodableValue(path));
+      }
+    }
+    if (!list.empty()) {
+      external_open_channel_->InvokeMethod(
+          "onExternalFilesOpened",
+          std::make_unique<flutter::EncodableValue>(list));
+    }
+    return;
+  }
+
+  for (const auto& path : paths) {
+    if (!path.empty()) {
+      pending_external_files_.push_back(path);
+    }
+  }
 }
 
 flutter::EncodableMap FlutterWindow::BuildWindowStateMap() const {
@@ -350,6 +406,45 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WM_COPYDATA) {
+    const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+    if (cds != nullptr && cds->dwData == kExternalOpenCopyDataId) {
+      const bool was_hidden = is_hidden_to_tray_;
+      is_hidden_to_tray_ = false;
+      is_minimized_ = false;
+      is_focused_ = true;
+      ::ShowWindow(hwnd, is_maximized_ ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+      ::SetForegroundWindow(hwnd);
+      if (flutter_controller_) {
+        flutter_controller_->ForceRedraw();
+      }
+      EmitWindowStateChanged();
+      if (was_hidden) {
+        EmitTrayAction("restore");
+      }
+
+      if (cds->lpData != nullptr && cds->cbData > 0) {
+        std::string payload(static_cast<const char*>(cds->lpData),
+                            cds->cbData);
+        std::vector<std::string> paths;
+        size_t start = 0;
+        while (start < payload.size()) {
+          size_t end = payload.find('\n', start);
+          if (end == std::string::npos) {
+            end = payload.size();
+          }
+          std::string item = payload.substr(start, end - start);
+          if (!item.empty()) {
+            paths.push_back(std::move(item));
+          }
+          start = end + 1;
+        }
+        HandleExternalFilesOpened(paths);
+      }
+      return TRUE;
+    }
+  }
+
   if (message == kTrayCallbackMessage) {
     const UINT event = LOWORD(lparam);
     if (event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK) {
