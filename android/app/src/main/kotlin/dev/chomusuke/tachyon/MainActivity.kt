@@ -11,7 +11,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
-import com.ryanheise.audioservice.AudioServiceActivity
+import dev.chomusuke.media_session.MediaSessionFlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -19,7 +19,7 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
-class MainActivity : AudioServiceActivity() {
+class MainActivity : MediaSessionFlutterActivity() {
   private companion object {
     const val EXTERNAL_OPEN_CHANNEL = "dev.chomusuke.tachyon/external_open"
   }

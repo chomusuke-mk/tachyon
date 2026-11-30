@@ -1,10 +1,11 @@
 import 'dart:io';
 
-import 'package:audio_service/audio_service.dart' as as_lib;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jsonc/jsonc.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:media_session/media_session.dart';
+import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tachyon/app/app.dart';
@@ -16,8 +17,7 @@ import 'package:tachyon/core/lifecycle/window_control_bridge.dart';
 import 'package:tachyon/core/metadata/metadata_service.dart';
 import 'package:tachyon/core/metadata/metadata_utils.dart';
 import 'package:tachyon/core/playback/playback_controller.dart';
-import 'package:tachyon/core/playback/tachyon_audio_handler.dart';
-import 'package:tachyon/core/store/domain/track.dart';
+import 'package:tachyon/core/playback/system_media_service.dart';
 import 'package:tachyon/core/store/library_store.dart';
 import 'package:tachyon/features/library/presentation/controllers/library_controller.dart';
 import 'package:tachyon/features/locales/data/locale_repository.dart';
@@ -30,6 +30,41 @@ import 'package:tachyon/features/settings/presentation/controllers/settings_cont
 import 'package:tachyon/features/shell/presentation/screens/tachyon_shell.dart';
 import 'package:tachyon/features/shell/presentation/widgets/desktop_window_bar.dart';
 import 'package:tachyon/shared/widgets/app_background.dart';
+
+class _FakeMediaSessionPlatform extends MediaSessionPlatform
+    with MockPlatformInterfaceMixin {
+  MediaSessionPlatformCallbacks? callbacks;
+
+  @override
+  Future<void> initialize({
+    required MediaSessionConfig config,
+    required MediaSessionPlatformCallbacks callbacks,
+  }) async {
+    this.callbacks = callbacks;
+  }
+
+  @override
+  Future<void> setLogLevel(MediaSessionLogLevel level) async {}
+
+  @override
+  Future<void> updateItem(MediaItem<Object?>? item) async {}
+
+  @override
+  Future<void> updatePlaybackState(
+    MediaPlaybackState state, {
+    bool isSeek = false,
+    ResolvedNotificationActions? resolvedActions,
+  }) async {}
+
+  @override
+  Future<bool> requestAudioFocus() async => true;
+
+  @override
+  Future<void> abandonAudioFocus() async {}
+
+  @override
+  Future<void> dispose() async {}
+}
 
 class _TestLocaleRepo extends LocaleRepository {
   @override
@@ -281,34 +316,25 @@ void main() {
       await lifecycle.handleTaskRemoved(isPlaying: false);
       expect(lifecycle.mode, equals(AppLifecycleMode.suspended));
 
-      // Swiping away while audio is playing (TachyonAudioHandler.onTaskRemoved) enters background.
-      final handler = TachyonAudioHandler(
+      // Swiping away while audio is playing (SystemMediaService onTaskRemoved) enters background.
+      final previousPlatform = MediaSessionPlatform.instance;
+      final fakePlatform = _FakeMediaSessionPlatform();
+      MediaSessionPlatform.instance = fakePlatform;
+      final mediaService = await SystemMediaService.initialize(
         playbackController: playbackController,
-        onTaskRemovedWhilePlaying: () =>
-            lifecycle.handleTaskRemoved(isPlaying: true),
+        lifecycleController: lifecycle,
       );
-      addTearDown(handler.dispose);
+      addTearDown(() async {
+        await mediaService.dispose();
+        MediaSessionPlatform.instance = previousPlatform;
+      });
 
-      const track = Track(
-        id: 1,
-        filePath: '/music/test.mp3',
-        title: 'Test Track',
-        durationMs: 120000,
-        fileSize: 1000,
-        modifiedAt: 0,
-      );
-      handler.playbackState.add(
-        as_lib.PlaybackState(
-          playing: true,
-          processingState: as_lib.AudioProcessingState.ready,
-          updatePosition: const Duration(seconds: 10),
-        ),
-      );
-      handler.mediaItem.add(
-        as_lib.MediaItem(id: track.filePath, title: track.title),
-      );
+      playbackController.mockPlaying = true;
+      playbackController.notifyListeners();
+      await mediaService.syncNow();
 
-      await handler.onTaskRemoved();
+      fakePlatform.callbacks!.onTaskRemoved();
+      await pumpEventQueue();
       expect(lifecycle.mode, equals(AppLifecycleMode.background));
 
       // Opening the app back on Android triggers resumed -> restores to active.

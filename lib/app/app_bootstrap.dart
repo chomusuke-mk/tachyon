@@ -200,9 +200,21 @@ abstract final class AppBootstrap {
       trayService: desktopTrayService,
     );
 
+    final externalOpenCoordinator = ExternalOpenCoordinator(
+      store: libraryStore,
+      playbackController: playbackController,
+      settingsController: settingsController,
+      metadataService: metadataService,
+      playlistsController: playlistsController,
+      lifecycleController: lifecycleController,
+    );
+
     final systemMediaService = await SystemMediaService.initialize(
       playbackController: playbackController,
       lifecycleController: lifecycleController,
+      libraryStore: libraryStore,
+      playlistsController: playlistsController,
+      externalOpenCoordinator: externalOpenCoordinator,
     );
     _log.d('SystemMediaService initialized');
 
@@ -218,14 +230,6 @@ abstract final class AppBootstrap {
     );
     unawaited(radioController.init());
 
-    final externalOpenCoordinator = ExternalOpenCoordinator(
-      store: libraryStore,
-      playbackController: playbackController,
-      settingsController: settingsController,
-      metadataService: metadataService,
-      playlistsController: playlistsController,
-      lifecycleController: lifecycleController,
-    );
     final externalOpenBridge = ExternalOpenBridge();
     final nativeInitialFiles = await externalOpenBridge.initialize(
       onFilesOpened: (paths) =>

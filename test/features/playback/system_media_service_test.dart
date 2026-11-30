@@ -1,49 +1,151 @@
-import 'dart:async';
 import 'dart:io';
-import 'dart:ui' as ui;
 
-import 'package:audio_service/audio_service.dart' as as_lib;
-import 'package:dbus/dbus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_session/media_session.dart';
+import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tachyon/core/database/app_database.dart';
 import 'package:tachyon/core/lifecycle/app_lifecycle_controller.dart';
 import 'package:tachyon/core/lifecycle/app_lifecycle_mode.dart';
 import 'package:tachyon/core/lifecycle/window_control_bridge.dart';
+import 'package:tachyon/core/logging/app_logger.dart';
+import 'package:tachyon/core/metadata/metadata_utils.dart';
+import 'package:tachyon/core/playback/domain/playback_state.dart';
+import 'package:tachyon/core/playback/domain/radio_station.dart';
+import 'package:tachyon/core/playback/playback_controller.dart';
+import 'package:tachyon/core/playback/system_media_service.dart';
+import 'package:tachyon/core/store/domain/album.dart';
 import 'package:tachyon/core/store/domain/artist.dart';
 import 'package:tachyon/core/store/domain/track.dart';
-import 'package:tachyon/core/playback/domain/playback_state.dart';
-import 'package:tachyon/core/playback/playback_controller.dart';
-import 'package:tachyon/core/playback/bridges/linux_mpris_artwork_io.dart';
-import 'package:tachyon/core/playback/bridges/linux_mpris_bridge.dart';
-import 'package:tachyon/core/playback/tachyon_audio_handler.dart';
+import 'package:tachyon/core/store/library_store.dart';
+import 'package:tachyon/features/playlists/presentation/controllers/playlists_controller.dart';
 import 'package:tachyon/features/settings/data/settings_repository.dart';
-import 'package:tachyon/core/metadata/metadata_utils.dart';
+
+class RecordingMediaSessionPlatform extends MediaSessionPlatform
+    with MockPlatformInterfaceMixin {
+  MediaSessionConfig? initializedConfig;
+  MediaSessionPlatformCallbacks? callbacks;
+  final List<MediaItem<Object?>?> updatedItems = <MediaItem<Object?>?>[];
+  final List<MediaPlaybackState> updatedStates = <MediaPlaybackState>[];
+  final List<bool> isSeekFlags = <bool>[];
+  final List<ResolvedNotificationActions?> resolvedActionSnapshots =
+      <ResolvedNotificationActions?>[];
+  int requestAudioFocusCount = 0;
+  int abandonAudioFocusCount = 0;
+  int disposeCount = 0;
+  bool audioFocusResult = true;
+
+  MediaItem<Object?>? get lastItem =>
+      updatedItems.isEmpty ? null : updatedItems.last;
+
+  MediaPlaybackState? get lastState =>
+      updatedStates.isEmpty ? null : updatedStates.last;
+
+  ResolvedNotificationActions? get lastResolvedActions =>
+      resolvedActionSnapshots.isEmpty ? null : resolvedActionSnapshots.last;
+
+  @override
+  Future<void> initialize({
+    required MediaSessionConfig config,
+    required MediaSessionPlatformCallbacks callbacks,
+  }) async {
+    initializedConfig = config;
+    this.callbacks = callbacks;
+  }
+
+  @override
+  Future<void> setLogLevel(MediaSessionLogLevel level) async {}
+
+  @override
+  Future<void> updateItem(MediaItem<Object?>? item) async {
+    updatedItems.add(item);
+  }
+
+  @override
+  Future<void> updatePlaybackState(
+    MediaPlaybackState state, {
+    bool isSeek = false,
+    ResolvedNotificationActions? resolvedActions,
+  }) async {
+    updatedStates.add(state);
+    isSeekFlags.add(isSeek);
+    resolvedActionSnapshots.add(resolvedActions);
+  }
+
+  @override
+  Future<bool> requestAudioFocus() async {
+    requestAudioFocusCount++;
+    return audioFocusResult;
+  }
+
+  @override
+  Future<void> abandonAudioFocus() async {
+    abandonAudioFocusCount++;
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposeCount++;
+  }
+}
 
 class FakePlaybackController extends PlaybackController {
   FakePlaybackController({
+    super.store,
     required super.settingsRepository,
   });
 
   int playCount = 0;
   int pauseCount = 0;
+  int nextCount = 0;
+  int previousCount = 0;
   Duration? lastSeekPosition;
   LoopMode? lastSetLoop;
   bool? lastShuffle;
-  void Function(bool)? onSetMinimized;
+  double? lastSetRate;
+  bool fakePauseOnDeviceChange = true;
+  ResolvedPlaybackMetadata? overrideDisplayMetadata;
 
   PlaybackState _fakeState = const PlaybackState.initial();
   final ValueNotifier<Duration> _fakePositionNotifier =
+      ValueNotifier<Duration>(Duration.zero);
+  final ValueNotifier<Duration> _fakeSystemPositionNotifier =
       ValueNotifier<Duration>(Duration.zero);
 
   @override
   PlaybackState get state => _fakeState;
 
   @override
+  AudioPlayable? get currentPlayable => _fakeState.currentPlayable;
+
+  @override
   Track? get currentTrack => _fakeState.currentTrack;
 
   @override
+  ResolvedPlaybackMetadata? get currentDisplayMetadata =>
+      overrideDisplayMetadata ?? super.currentDisplayMetadata;
+
+  @override
   bool get isPlaying => _fakeState.isPlaying;
+
+  @override
+  bool get isBuffering => _fakeState.isBuffering;
+
+  @override
+  bool get isCompleted => _fakeState.isCompleted;
+
+  @override
+  bool get isLiveStream => _fakeState.isLiveStream;
+
+  @override
+  bool get hasNext => _fakeState.hasNext;
+
+  @override
+  bool get hasPrevious => _fakeState.hasPrevious;
+
+  @override
+  bool get isInfiniteMixEnabled => _fakeState.isInfiniteMixEnabled;
 
   @override
   Duration get position => _fakeState.position;
@@ -58,6 +160,10 @@ class FakePlaybackController extends PlaybackController {
   ValueListenable<Duration> get positionListenable => _fakePositionNotifier;
 
   @override
+  ValueListenable<Duration> get systemPositionListenable =>
+      _fakeSystemPositionNotifier;
+
+  @override
   bool get isShuffled => _fakeState.isShuffled;
 
   @override
@@ -69,16 +175,22 @@ class FakePlaybackController extends PlaybackController {
   @override
   double get volume => _fakeState.volume;
 
+  @override
+  bool get pauseOnDeviceChange => fakePauseOnDeviceChange;
+
   void emitPlaybackState(PlaybackState state) {
     _fakeState = state;
     _fakePositionNotifier.value = state.position;
+    _fakeSystemPositionNotifier.value = state.position;
     notifyListeners();
   }
 
   @override
   Future<void> play() async {
     playCount++;
-    emitPlaybackState(_fakeState.copyWith(isPlaying: true));
+    emitPlaybackState(
+      _fakeState.copyWith(isPlaying: true, isCompleted: false),
+    );
   }
 
   @override
@@ -91,6 +203,16 @@ class FakePlaybackController extends PlaybackController {
   Future<void> stop() async {
     pauseCount++;
     emitPlaybackState(_fakeState.copyWith(isPlaying: false));
+  }
+
+  @override
+  Future<void> next() async {
+    nextCount++;
+  }
+
+  @override
+  Future<void> previous() async {
+    previousCount++;
   }
 
   @override
@@ -112,45 +234,62 @@ class FakePlaybackController extends PlaybackController {
   }
 
   @override
-  void setLifecycleMode(AppLifecycleMode mode) {
-    super.setLifecycleMode(mode);
-    onSetMinimized?.call(mode != AppLifecycleMode.active);
+  Future<void> setRate(double rate) async {
+    lastSetRate = rate;
+    emitPlaybackState(_fakeState.copyWith(rate: rate));
   }
 
   @override
-  void setMinimized(bool minimized) {
-    super.setMinimized(minimized);
-    onSetMinimized?.call(minimized);
+  Future<void> setVolume(double volume) async {
+    emitPlaybackState(_fakeState.copyWith(volume: volume.clamp(0.0, 2.0)));
+  }
+
+  @override
+  void dispose() {
+    _fakePositionNotifier.dispose();
+    _fakeSystemPositionNotifier.dispose();
+    super.dispose();
   }
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  group('TachyonAudioHandler & System Media Service Unit Tests', () {
+  group('SystemMediaService with MediaSession<AudioPlayable>', () {
+    late MediaSessionPlatform previousPlatform;
+    late RecordingMediaSessionPlatform fakePlatform;
+    late MediaSessionLogCallback? previousOnLog;
+    late LogLevel previousMinLevel;
+    late LogSink? previousSink;
+
     late SettingsRepository settingsRepo;
     late FakePlaybackController controller;
-    late TachyonAudioHandler handler;
     late Directory tempCacheDir;
 
     setUp(() async {
+      previousPlatform = MediaSessionPlatform.instance;
+      fakePlatform = RecordingMediaSessionPlatform();
+      MediaSessionPlatform.instance = fakePlatform;
+
+      previousOnLog = MediaSession.onLog;
+      previousMinLevel = AppLogger.minLevel;
+      previousSink = AppLogger.sink;
+
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
       settingsRepo = SettingsRepository(prefs);
-      tempCacheDir = await Directory.systemTemp.createTemp('tachyon_cover_test');
+      tempCacheDir = await Directory.systemTemp.createTemp(
+        'tachyon_system_media_test_',
+      );
       MetadataUtils.init(tempCacheDir.path, tempCacheDir.path);
-
-      controller = FakePlaybackController(
-        settingsRepository: settingsRepo,
-      );
-
-      handler = TachyonAudioHandler(
-        playbackController: controller,
-      );
+      controller = FakePlaybackController(settingsRepository: settingsRepo);
     });
 
     tearDown(() async {
-      handler.dispose();
+      MediaSessionPlatform.instance = previousPlatform;
+      MediaSession.onLog = previousOnLog;
+      AppLogger.minLevel = previousMinLevel;
+      AppLogger.sink = previousSink;
       controller.dispose();
       try {
         if (tempCacheDir.existsSync()) {
@@ -159,332 +298,160 @@ void main() {
       } catch (_) {}
     });
 
-    test('Initial mediaItem is null and playbackState is idle', () {
-      expect(handler.mediaItem.value, isNull);
-      expect(handler.playbackState.value.playing, isFalse);
-      expect(
-        handler.playbackState.value.processingState,
-        equals(as_lib.AudioProcessingState.idle),
+    test('configures MediaSession with Tachyon Android/Linux/AudioFocus defaults', () async {
+      final service = await SystemMediaService.initialize(
+        playbackController: controller,
       );
+      addTearDown(service.dispose);
+
+      final cfg = fakePlatform.initializedConfig!;
+      expect(
+        cfg.androidNotificationChannelId,
+        equals('dev.chomusuke.tachyon.playback'),
+      );
+      expect(
+        cfg.androidNotificationChannelName,
+        equals('Tachyon Music Playback'),
+      );
+      expect(cfg.androidNotificationIcon, equals('drawable/ic_notification'));
+      expect(cfg.androidStopForegroundOnPause, isFalse);
+      expect(cfg.androidAutoResizeArtworkPx, equals(512));
+      expect(cfg.maxNotificationActions, equals(5));
+      expect(
+        cfg.linuxMprisBusName,
+        equals('org.mpris.MediaPlayer2.dev.chomusuke.tachyon'),
+      );
+      expect(cfg.linuxDesktopEntry, equals('tachyon'));
+      expect(cfg.linuxNormalizeArtworkSquare, isTrue);
+      expect(cfg.audioFocus.category, equals(AudioFocusCategory.music));
+      expect(
+        cfg.audioFocus.duckBehavior,
+        equals(AudioFocusDuckBehavior.duckOthers),
+      );
+      expect(cfg.audioFocus.autoPauseOnBecomingNoisy, isTrue);
+
+      expect(fakePlatform.lastItem, isNull);
+      expect(
+        fakePlatform.lastState?.processingState,
+        equals(MediaProcessingState.idle),
+      );
+      expect(fakePlatform.lastState?.playing, isFalse);
     });
 
-    test('Syncs mediaItem and playbackState when current track is updated', () async {
-      const artist = Artist(id: 1, name: 'Tachyon Artist');
-      const track = Track(
-        id: 10,
-        filePath: '/music/song.mp3',
-        title: 'Song Title',
-        durationMs: 240000,
-        fileSize: 5000000,
-        modifiedAt: 123456789,
-        artists: [artist],
+    test('syncs generic MediaItem<AudioPlayable>, local artwork, in-memory artwork bytes, and live streams', () async {
+      final service = await SystemMediaService.initialize(
+        playbackController: controller,
+      );
+      addTearDown(service.dispose);
+
+      final coverFile = File('${tempCacheDir.path}/cover.png');
+      await coverFile.writeAsBytes(const <int>[137, 80, 78, 71, 13, 10, 26, 10]);
+
+      final track1 = Track(
+        id: 1,
+        filePath: '/music/song1.flac',
+        title: 'First Light',
+        durationMs: 245000,
+        fileSize: 2048,
+        modifiedAt: 0,
+        album: const Album(id: 1, name: 'Dawn'),
+        artists: const [Artist(id: 1, name: 'Chomusuke')],
+        artworkUri: coverFile.path,
+      );
+      final track2 = Track(
+        id: 2,
+        filePath: '/music/song2.mp3',
+        title: 'Second Wind',
+        durationMs: 180000,
+        fileSize: 1024,
+        modifiedAt: 0,
       );
 
       controller.emitPlaybackState(
         PlaybackState(
           currentIndex: 0,
-          queue: [
-            track.toAudioSource(),
-          ],
+          queue: [track1.toAudioSource(), track2.toAudioSource()],
           isPlaying: true,
-          position: const Duration(seconds: 42),
-          duration: const Duration(milliseconds: 240000),
+          position: const Duration(seconds: 15),
+          duration: const Duration(milliseconds: 245000),
+          rate: 1.25,
           loopMode: LoopMode.all,
           isShuffled: true,
         ),
       );
+      await pumpEventQueue();
 
-      // Wait a microtask for controller listener to execute
-      await Future<void>.delayed(Duration.zero);
-
-      final item = handler.mediaItem.value;
+      final item = service.session.currentItem;
       expect(item, isNotNull);
-      expect(item!.id, equals('/music/song.mp3'));
-      expect(item.title, equals('Song Title'));
-      expect(item.artist, equals('Tachyon Artist'));
-      expect(item.duration, equals(const Duration(milliseconds: 240000)));
+      expect(identical(item!.data, track1), isTrue);
+      expect(item.id, equals('/music/song1.flac'));
+      expect(item.title, equals('First Light'));
+      expect(item.subtitle, equals('Chomusuke'));
+      expect(item.duration, equals(const Duration(milliseconds: 245000)));
+      expect(item.artwork?.uri, equals(coverFile.path));
+      expect(fakePlatform.requestAudioFocusCount, equals(1));
 
-      final pbState = handler.playbackState.value;
-      expect(pbState.playing, isTrue);
-      expect(pbState.processingState, equals(as_lib.AudioProcessingState.ready));
-      expect(pbState.updatePosition, equals(const Duration(seconds: 42)));
-      expect(pbState.repeatMode, equals(as_lib.AudioServiceRepeatMode.all));
-      expect(pbState.shuffleMode, equals(as_lib.AudioServiceShuffleMode.all));
-    });
+      final osState = fakePlatform.lastState!;
+      expect(osState.playing, isTrue);
+      expect(osState.processingState, equals(MediaProcessingState.ready));
+      expect(osState.speed, equals(1.25));
+      expect(osState.repeatMode, equals(MediaRepeatMode.all));
+      expect(osState.shuffleEnabled, isTrue);
+      expect(osState.isLive, isFalse);
+      expect(osState.canGoNext, isTrue);
+      expect(osState.canGoPrevious, isTrue);
+      expect(osState.enabledActions, contains(MediaAction.seek));
+      // No store passed => toggleLike auto-filtered out!
+      expect(osState.enabledActions, isNot(contains(MediaAction.toggleLike)));
 
-    test('Handler play, pause, seek, and loop calls delegate to controller', () async {
-      await handler.play();
-      expect(controller.playCount, equals(1));
+      // Switch to a live radio stream with in-memory artwork bytes.
+      final liveBytes = Uint8List.fromList(const <int>[1, 2, 3, 4, 5]);
+      final station = RadioStation(
+        id: 7,
+        name: 'Tachyon FM',
+        streamUrl: 'https://radio.example.com/stream',
+        genre: 'Electronic',
+        country: 'JP',
+        createdAt: DateTime(2026),
+      );
+      controller.overrideDisplayMetadata = ResolvedPlaybackMetadata(
+        title: 'Midnight Mix',
+        subtitle: 'DJ Live • Tachyon FM',
+        album: 'Tachyon FM',
+        artworkBytes: liveBytes,
+        isFromLiveMetadata: true,
+      );
+      controller.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [station.toAudioSource()],
+          isPlaying: true,
+          duration: Duration.zero,
+        ),
+      );
+      await pumpEventQueue();
 
-      await handler.pause();
-      expect(controller.pauseCount, equals(1));
+      final liveItem = fakePlatform.lastItem!;
+      expect(liveItem.title, equals('Midnight Mix'));
+      expect(liveItem.subtitle, equals('DJ Live • Tachyon FM'));
+      expect(liveItem.duration, isNull);
+      expect(liveItem.artwork?.isMemory, isTrue);
+      expect(liveItem.artwork?.bytes, equals(liveBytes));
 
-      await handler.seek(const Duration(seconds: 90));
-      expect(controller.lastSeekPosition, equals(const Duration(seconds: 90)));
-
-      await handler.setRepeatMode(as_lib.AudioServiceRepeatMode.one);
-      expect(controller.lastSetLoop, equals(LoopMode.one));
-    });
-
-    test('onTaskRemoved stops playback only when not playing', () async {
-      // 1. When not playing: onTaskRemoved should call stop
-      controller.emitPlaybackState(const PlaybackState(isPlaying: false));
-      await Future<void>.delayed(Duration.zero);
-
-      await handler.onTaskRemoved();
+      final liveOsState = fakePlatform.lastState!;
+      expect(liveOsState.isLive, isTrue);
+      expect(liveOsState.enabledActions, isNot(contains(MediaAction.seek)));
       expect(
-        handler.playbackState.value.processingState,
-        equals(as_lib.AudioProcessingState.idle),
+        liveOsState.enabledActions,
+        isNot(contains(MediaAction.seekForward)),
       );
-
-      // 2. When playing: onTaskRemoved preserves playing state for headless mode
-      controller.emitPlaybackState(const PlaybackState(isPlaying: true));
-      await Future<void>.delayed(Duration.zero);
-
-      await handler.onTaskRemoved();
-      // Should remain playing (no stop executed)
-      expect(handler.playbackState.value.playing, isTrue);
-    });
-
-    test('LinuxMprisBridge accurately maps playback status, volume, and metadata', () async {
-      final mpris = LinuxMprisBridge(
-        handler: handler,
-        playbackController: controller,
-      );
-
-      const artist = Artist(id: 1, name: 'MPRIS Artist');
-      const track = Track(
-        id: 10,
-        filePath: '/music/mpris.mp3',
-        title: 'MPRIS Song',
-        durationMs: 180000,
-        fileSize: 3000000,
-        modifiedAt: 123456789,
-        artists: [artist],
-      );
-
-      controller.emitPlaybackState(
-        PlaybackState(
-          currentIndex: 0,
-          queue: [
-            track.toAudioSource(),
-          ],
-          isPlaying: true,
-          position: const Duration(seconds: 15),
-          duration: const Duration(milliseconds: 180000),
-          volume: 0.75,
-          loopMode: LoopMode.all,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-
-      expect(mpris.playbackStatus, equals('Playing'));
-      expect(mpris.volume, closeTo(0.75, 0.001));
-      expect(mpris.loopStatus, equals('Playlist'));
-      expect(mpris.metadata, isNotNull);
-
-      await mpris.pause();
-      expect(controller.pauseCount, equals(1));
-    });
-
-    test('LinuxMprisBridge sanitizes negative ephemeral and null track IDs into valid D-Bus object paths and falls back duration', () async {
-      final mpris = LinuxMprisBridge(
-        handler: handler,
-        playbackController: controller,
-      );
-
-      const ephemeralNegOne = Track(
-        id: -1,
-        filePath: '/tmp/Coméntale_24_.opus',
-        title: 'Coméntale',
-        durationMs: 0,
-        fileSize: 0,
-        modifiedAt: 1,
-        artists: [Artist(name: 'Akon'), Artist(name: 'Ozuna')],
-      );
-      controller.emitPlaybackState(
-        PlaybackState(
-          currentIndex: 0,
-          queue: [ephemeralNegOne.toAudioSource()],
-          isPlaying: true,
-          duration: const Duration(seconds: 205),
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-
-      var meta = mpris.metadata.asStringVariantDict();
-      var trackPath = meta['mpris:trackid']?.asObjectPath().value;
-      expect(trackPath, equals('/org/mpris/MediaPlayer2/Track/e_1'));
-      expect(trackPath, isNot(contains('-')));
-      expect(() => DBusObjectPath(trackPath!), returnsNormally);
       expect(
-        meta['mpris:length']?.asInt64(),
-        equals(const Duration(seconds: 205).inMicroseconds),
+        liveOsState.enabledActions,
+        isNot(contains(MediaAction.seekBackward)),
       );
-
-      const ephemeralNegFortyTwo = Track(
-        id: -42,
-        filePath: '/tmp/another.opus',
-        title: 'Another',
-        durationMs: 120000,
-        fileSize: 0,
-        modifiedAt: 1,
-      );
-      controller.emitPlaybackState(
-        PlaybackState(
-          currentIndex: 0,
-          queue: [ephemeralNegFortyTwo.toAudioSource()],
-          isPlaying: true,
-          duration: const Duration(seconds: 120),
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      meta = mpris.metadata.asStringVariantDict();
-      trackPath = meta['mpris:trackid']?.asObjectPath().value;
-      expect(trackPath, equals('/org/mpris/MediaPlayer2/Track/e_42'));
-      expect(() => DBusObjectPath(trackPath!), returnsNormally);
-
-      const pendingNullId = Track(
-        id: null,
-        filePath: '/music/pending.flac',
-        title: 'Pending',
-        durationMs: 0,
-        fileSize: 1000,
-        modifiedAt: 1,
-        isMetadataPending: true,
-      );
-      controller.emitPlaybackState(
-        PlaybackState(
-          currentIndex: 0,
-          queue: [pendingNullId.toAudioSource()],
-          isPlaying: true,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      meta = mpris.metadata.asStringVariantDict();
-      trackPath = meta['mpris:trackid']?.asObjectPath().value;
-      expect(
-        trackPath,
-        matches(RegExp(r'^/org/mpris/MediaPlayer2/Track/p_\d+$')),
-      );
-      expect(() => DBusObjectPath(trackPath!), returnsNormally);
-
-      const persistedTrack = Track(
-        id: 10,
-        filePath: '/music/saved.mp3',
-        title: 'Saved',
-        durationMs: 90000,
-        fileSize: 2000,
-        modifiedAt: 1,
-      );
-      controller.emitPlaybackState(
-        PlaybackState(
-          currentIndex: 0,
-          queue: [persistedTrack.toAudioSource()],
-          isPlaying: true,
-          duration: const Duration(seconds: 90),
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      meta = mpris.metadata.asStringVariantDict();
-      trackPath = meta['mpris:trackid']?.asObjectPath().value;
-      expect(trackPath, equals('/org/mpris/MediaPlayer2/Track/t_10'));
     });
 
-    test('LinuxMprisBridge emits D-Bus signals for negative-ID ephemeral tracks without DBusClosedException', () async {
-      if (!Platform.isLinux) return;
-
-      final uncaughtErrors = <Object>[];
-      await runZonedGuarded(
-        () async {
-          final mpris = LinuxMprisBridge(
-            handler: handler,
-            playbackController: controller,
-            metadataDebounceDuration: const Duration(milliseconds: 20),
-            stateCoalesceDuration: const Duration(milliseconds: 5),
-          );
-          addTearDown(mpris.dispose);
-
-          await mpris.initialize();
-          expect(mpris.registeredBusName, isNotNull);
-
-          const ephemeralTrack = Track(
-            id: -1,
-            filePath: '/tmp/Coméntale_24_.opus',
-            title: 'Coméntale',
-            durationMs: 0,
-            fileSize: 0,
-            modifiedAt: 1,
-            artists: [Artist(name: 'Akon'), Artist(name: 'Ozuna')],
-          );
-          controller.emitPlaybackState(
-            PlaybackState(
-              currentIndex: 0,
-              queue: [ephemeralTrack.toAudioSource()],
-              isPlaying: true,
-              duration: const Duration(seconds: 190),
-            ),
-          );
-          await Future<void>.delayed(Duration.zero);
-          await mpris.flushPendingSignalsForTest();
-
-          const secondTrack = Track(
-            id: -2,
-            filePath: '/tmp/second.opus',
-            title: 'Second External',
-            durationMs: 180000,
-            fileSize: 0,
-            modifiedAt: 2,
-          );
-          controller.emitPlaybackState(
-            PlaybackState(
-              currentIndex: 0,
-              queue: [secondTrack.toAudioSource()],
-              isPlaying: true,
-              duration: const Duration(seconds: 180),
-            ),
-          );
-          await Future<void>.delayed(Duration.zero);
-          await mpris.flushPendingSignalsForTest();
-
-          expect(mpris.emittedSignalCount, greaterThanOrEqualTo(2));
-        },
-        (error, _) {
-          uncaughtErrors.add(error);
-        },
-      );
-
-      expect(uncaughtErrors, isEmpty);
-    });
-
-    test('TachyonMprisObject returns full property maps via getAllProperties', () async {
-      final mpris = LinuxMprisBridge(
-        handler: handler,
-        playbackController: controller,
-      );
-      final mprisObject = TachyonMprisObject(mpris);
-
-      final rootProps = await mprisObject.getAllProperties('org.mpris.MediaPlayer2');
-      expect(rootProps, isA<DBusGetAllPropertiesResponse>());
-      final rootMap = (rootProps as DBusGetAllPropertiesResponse).values[0].asStringVariantDict();
-      expect(rootMap['Identity']?.asString(), equals('Tachyon'));
-      expect(rootMap['DesktopEntry']?.asString(), equals(''));
-
-      final playerProps = await mprisObject.getAllProperties('org.mpris.MediaPlayer2.Player');
-      expect(playerProps, isA<DBusGetAllPropertiesResponse>());
-      final playerMap = (playerProps as DBusGetAllPropertiesResponse).values[0].asStringVariantDict();
-      expect(playerMap['CanPlay']?.asBoolean(), isTrue);
-      expect(playerMap['CanControl']?.asBoolean(), isTrue);
-      expect(playerMap['PlaybackStatus'], isNotNull);
-      expect(playerMap['Metadata'], isNotNull);
-    });
-
-    test('AppLifecycleController suspended mode updates modeListenable and notifies playback controller', () async {
-      bool? lastMinimizedSentToController;
-      controller.onSetMinimized = (minimized) {
-        lastMinimizedSentToController = minimized;
-      };
-
+    test('dispatches OS transport, clamped seek jumps, repeat/shuffle/speed, stop, and show UI commands', () async {
       final bridge = WindowControlBridge(
         attachChannelHandler: false,
         isDesktopOverride: false,
@@ -495,274 +462,401 @@ void main() {
         startTrimmerOnActive: false,
         observeFlutterLifecycle: false,
       );
-
-      expect(lifecycle.mode, equals(AppLifecycleMode.active));
-
-      lifecycle.enterSuspended();
-      expect(lifecycle.mode, equals(AppLifecycleMode.suspended));
-      expect(lifecycle.modeListenable.value, equals(AppLifecycleMode.suspended));
-      expect(lastMinimizedSentToController, isTrue);
-
-      await lifecycle.enterActive();
-      expect(lifecycle.mode, equals(AppLifecycleMode.active));
-      expect(lifecycle.modeListenable.value, equals(AppLifecycleMode.active));
-      expect(lastMinimizedSentToController, isFalse);
-
-      lifecycle.dispose();
-      bridge.dispose();
-    });
-  });
-
-  group('LinuxMprisArtwork Square Normalization Tests', () {
-    late Directory mprisArtTempDir;
-
-    setUp(() async {
-      mprisArtTempDir = await Directory.systemTemp.createTemp(
-        'tachyon_mpris_art_test_',
-      );
-      LinuxMprisArtwork.cacheDirectoryOverride = mprisArtTempDir;
-    });
-
-    tearDown(() async {
-      LinuxMprisArtwork.cacheDirectoryOverride = null;
-      if (await mprisArtTempDir.exists()) {
-        await mprisArtTempDir.delete(recursive: true);
-      }
-    });
-
-    Uint8List buildLandscapePngBytes({
-      int width = 640,
-      int height = 360,
-    }) {
-      final rgba = Uint8List(width * height * 4);
-      final leftEdge = (width - height) ~/ 2;
-      final rightEdge = leftEdge + height;
-      for (var y = 0; y < height; y++) {
-        for (var x = 0; x < width; x++) {
-          final i = (y * width + x) * 4;
-          if (x < leftEdge) {
-            rgba[i] = 255;
-          } else if (x < rightEdge) {
-            rgba[i + 1] = 255;
-          } else {
-            rgba[i + 2] = 255;
-          }
-          rgba[i + 3] = 255;
-        }
-      }
-      return LinuxMprisArtwork.encodeRgbaToPng(rgba, width, height);
-    }
-
-    Uint8List buildPortraitPngBytes({
-      int width = 120,
-      int height = 240,
-    }) {
-      final rgba = Uint8List(width * height * 4);
-      final topEdge = (height - width) ~/ 2;
-      final bottomEdge = topEdge + width;
-      for (var y = 0; y < height; y++) {
-        for (var x = 0; x < width; x++) {
-          final i = (y * width + x) * 4;
-          if (y < topEdge) {
-            rgba[i] = 255;
-          } else if (y < bottomEdge) {
-            rgba[i + 1] = 255;
-          } else {
-            rgba[i + 2] = 255;
-          }
-          rgba[i + 3] = 255;
-        }
-      }
-      return LinuxMprisArtwork.encodeRgbaToPng(rgba, width, height);
-    }
-
-    Future<({int width, int height, Uint8List rgba})> decodePngFile(
-      String fileUri,
-    ) async {
-      final bytes = await File(Uri.parse(fileUri).toFilePath()).readAsBytes();
-      final codec = await ui.instantiateImageCodec(bytes);
-      try {
-        final frame = await codec.getNextFrame();
-        final image = frame.image;
-        try {
-          final data = await image.toByteData(
-            format: ui.ImageByteFormat.rawStraightRgba,
-          );
-          return (
-            width: image.width,
-            height: image.height,
-            rgba: data!.buffer.asUint8List(
-              data.offsetInBytes,
-              data.lengthInBytes,
-            ),
-          );
-        } finally {
-          image.dispose();
-        }
-      } finally {
-        codec.dispose();
-      }
-    }
-
-    ({int r, int g, int b, int a}) samplePixel(
-      Uint8List rgba,
-      int width,
-      int x,
-      int y,
-    ) {
-      final i = (y * width + x) * 4;
-      return (r: rgba[i], g: rgba[i + 1], b: rgba[i + 2], a: rgba[i + 3]);
-    }
-
-    test('Center-crops 16:9 landscape artwork to 256x256 square PNG without stretching', () async {
-      final sourceFile = File('${mprisArtTempDir.path}/landscape_raw');
-      await sourceFile.writeAsBytes(buildLandscapePngBytes(), flush: true);
-
-      final cache = LinuxMprisArtwork();
-      final outUri = await cache.prepareFromArtworkUri(sourceFile.path);
-      expect(outUri, isNotNull);
-      expect(outUri, startsWith('file://'));
-      expect(outUri, endsWith('_sq256.png'));
-
-      final decoded = await decodePngFile(outUri!);
-      expect(decoded.width, equals(256));
-      expect(decoded.height, equals(256));
-
-      // Sampling near left/center/right inside the output square confirms
-      // center-cropping of the green square region rather than stretching the
-      // outer red/blue bars into the box.
-      for (final x in [16, 128, 240]) {
-        final px = samplePixel(decoded.rgba, decoded.width, x, 128);
-        expect(px.g, greaterThan(220));
-        expect(px.r, lessThan(35));
-        expect(px.b, lessThan(35));
-      }
-    });
-
-    test('Center-crops portrait artwork smaller than 256px to exact 1:1 without upscaling', () async {
-      final sourceFile = File('${mprisArtTempDir.path}/portrait_raw');
-      await sourceFile.writeAsBytes(buildPortraitPngBytes(), flush: true);
-
-      final cache = LinuxMprisArtwork();
-      final outUri = await cache.prepareFromArtworkUri(sourceFile.path);
-      expect(outUri, isNotNull);
-      expect(outUri, endsWith('_sq256.png'));
-
-      final decoded = await decodePngFile(outUri!);
-      expect(decoded.width, equals(120));
-      expect(decoded.height, equals(120));
-
-      for (final y in [10, 60, 110]) {
-        final px = samplePixel(decoded.rgba, decoded.width, 60, y);
-        expect(px.g, greaterThan(220));
-        expect(px.r, lessThan(35));
-        expect(px.b, lessThan(35));
-      }
-    });
-
-    test('Keeps already-square local files untouched without creating derived PNG files', () async {
-      final rgba = Uint8List(300 * 300 * 4);
-      final squareFile = File('${mprisArtTempDir.path}/already_square');
-      await squareFile.writeAsBytes(
-        LinuxMprisArtwork.encodeRgbaToPng(rgba, 300, 300),
-        flush: true,
-      );
-
-      final cache = LinuxMprisArtwork();
-      final outUri = await cache.prepareFromArtworkUri(squareFile.path);
-      expect(outUri, equals(Uri.file(squareFile.path).toString()));
-
-      final generatedPngs = mprisArtTempDir
-          .listSync()
-          .whereType<File>()
-          .where((f) => f.path.endsWith('.png'))
-          .toList();
-      expect(generatedPngs, isEmpty);
-    });
-
-    test('Normalizes in-memory artworkBytes to a bounded 1:1 square PNG', () async {
-      final cache = LinuxMprisArtwork();
-      final landscapeBytes = buildLandscapePngBytes(width: 480, height: 270);
-      final outUri = await cache.prepareFromBytes(landscapeBytes);
-      expect(outUri, isNotNull);
-      expect(outUri, endsWith('_sq256.png'));
-
-      final decoded = await decodePngFile(outUri!);
-      expect(decoded.width, equals(256));
-      expect(decoded.height, equals(256));
-    });
-
-    test('LinuxMprisBridge serves normalized square mpris:artUrl via D-Bus properties and signals', () async {
-      SharedPreferences.setMockInitialValues({});
-      final prefs = await SharedPreferences.getInstance();
-      final settingsRepo = SettingsRepository(prefs);
-      final controller = FakePlaybackController(settingsRepository: settingsRepo);
-      final handler = TachyonAudioHandler(playbackController: controller);
-      final mpris = LinuxMprisBridge(
-        handler: handler,
-        playbackController: controller,
-        metadataDebounceDuration: const Duration(milliseconds: 15),
-        stateCoalesceDuration: const Duration(milliseconds: 5),
-      );
       addTearDown(() {
-        mpris.dispose();
-        handler.dispose();
-        controller.dispose();
+        lifecycle.dispose();
+        bridge.dispose();
       });
 
-      final landscapeFile = File('${mprisArtTempDir.path}/track_cover_wide');
-      await landscapeFile.writeAsBytes(buildLandscapePngBytes(), flush: true);
+      final service = await SystemMediaService.initialize(
+        playbackController: controller,
+        lifecycleController: lifecycle,
+      );
+      addTearDown(service.dispose);
 
-      final track = Track(
-        id: 77,
-        filePath: '/music/wide_cover.flac',
-        title: 'Wide Cover Song',
-        durationMs: 200000,
-        fileSize: 4096,
-        modifiedAt: 1,
-        artworkUri: landscapeFile.path,
+      const track = Track(
+        id: 10,
+        filePath: '/music/test.mp3',
+        title: 'Test Track',
+        durationMs: 25000,
+        fileSize: 512,
+        modifiedAt: 0,
+      );
+      controller.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [track.toAudioSource()],
+          isPlaying: false,
+          position: const Duration(seconds: 5),
+          duration: const Duration(seconds: 25),
+        ),
+      );
+      await pumpEventQueue();
+
+      final cb = fakePlatform.callbacks!;
+      cb.onAction(MediaAction.play);
+      await pumpEventQueue();
+      expect(controller.playCount, equals(1));
+      expect(controller.isPlaying, isTrue);
+
+      cb.onAction(MediaAction.seekForward);
+      await pumpEventQueue();
+      expect(controller.lastSeekPosition, equals(const Duration(seconds: 15)));
+
+      cb.onAction(MediaAction.seekForward);
+      await pumpEventQueue();
+      // Clamped at track duration (25s).
+      expect(controller.lastSeekPosition, equals(const Duration(seconds: 25)));
+
+      cb.onAction(MediaAction.seekBackward);
+      await pumpEventQueue();
+      expect(controller.lastSeekPosition, equals(const Duration(seconds: 15)));
+
+      cb.onSeek(const Duration(seconds: 2));
+      await pumpEventQueue();
+      expect(controller.lastSeekPosition, equals(const Duration(seconds: 2)));
+
+      cb.onAction(MediaAction.seekBackward);
+      await pumpEventQueue();
+      // Clamped at Duration.zero.
+      expect(controller.lastSeekPosition, equals(Duration.zero));
+
+      cb.onAction(MediaAction.skipToNext);
+      cb.onAction(MediaAction.skipToPrevious);
+      cb.onSetRepeatMode(MediaRepeatMode.one);
+      cb.onSetShuffle(true);
+      cb.onSetSpeed(1.5);
+      await pumpEventQueue();
+
+      expect(controller.nextCount, equals(1));
+      expect(controller.previousCount, equals(1));
+      expect(controller.lastSetLoop, equals(LoopMode.one));
+      expect(controller.lastShuffle, isTrue);
+      expect(controller.lastSetRate, equals(1.5));
+
+      await lifecycle.enterBackground();
+      expect(lifecycle.mode, equals(AppLifecycleMode.background));
+      cb.onShowUiRequested();
+      await pumpEventQueue();
+      expect(lifecycle.mode, equals(AppLifecycleMode.active));
+
+      cb.onAction(MediaAction.stop);
+      await pumpEventQueue();
+      expect(controller.pauseCount, equals(1));
+      expect(controller.isPlaying, isFalse);
+      expect(
+        fakePlatform.lastState?.processingState,
+        equals(MediaProcessingState.idle),
+      );
+      expect(fakePlatform.abandonAudioFocusCount, greaterThanOrEqualTo(1));
+    });
+
+    test('integrates toggleLike and isLiked with LibraryStore and PlaylistsController for tracks and radio stations', () async {
+      final db = AppDatabase.inMemory();
+      addTearDown(() async => db.close());
+
+      await db.upsertTracks(const [
+        ExtractedTrackData(
+          filePath: '/music/hearted.flac',
+          title: 'Heart Song',
+          artistNames: ['Heart Artist'],
+          albumName: 'Heart Album',
+          genreNames: ['Indie'],
+          durationMs: 120000,
+          fileSize: 1000,
+          modifiedAt: 0,
+        ),
+      ]);
+      final store = LibraryStore(db);
+      await store.reloadFromDatabase();
+      final trackId = store.tracks.single.id!;
+      final playlists = PlaylistsController(store: store);
+      addTearDown(() {
+        playlists.dispose();
+        store.dispose();
+      });
+
+      final storeController = FakePlaybackController(
+        store: store,
+        settingsRepository: settingsRepo,
+      );
+      addTearDown(storeController.dispose);
+
+      final service = await SystemMediaService.initialize(
+        playbackController: storeController,
+        libraryStore: store,
+        playlistsController: playlists,
+      );
+      addTearDown(service.dispose);
+
+      final track = store.getTrackById(trackId)!;
+      storeController.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [track.toAudioSource()],
+          isPlaying: true,
+          duration: track.duration,
+        ),
+      );
+      await pumpEventQueue();
+
+      expect(
+        fakePlatform.lastState?.enabledActions,
+        contains(MediaAction.toggleLike),
+      );
+      expect(fakePlatform.lastState?.isLiked, isFalse);
+
+      fakePlatform.callbacks!.onAction(MediaAction.toggleLike);
+      await pumpEventQueue();
+      expect(store.isTrackLiked(trackId), isTrue);
+      expect(fakePlatform.lastState?.isLiked, isTrue);
+
+      // UI-initiated toggle syncs back to OS state automatically.
+      await playlists.toggleLike(trackId);
+      await pumpEventQueue();
+      expect(store.isTrackLiked(trackId), isFalse);
+      expect(fakePlatform.lastState?.isLiked, isFalse);
+
+      // RadioStation save + favorite toggle from OS notification.
+      final radio = RadioStation(
+        name: 'Indie Radio',
+        streamUrl: 'https://radio.example.com/indie',
+        createdAt: DateTime(2026),
+      );
+      storeController.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [radio.toAudioSource()],
+          isPlaying: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fakePlatform.lastState?.isLiked, isFalse);
+
+      fakePlatform.callbacks!.onAction(MediaAction.toggleLike);
+      await pumpEventQueue();
+      expect(store.radioStations.single.isFavorite, isTrue);
+      expect(fakePlatform.lastState?.isLiked, isTrue);
+    });
+
+    test('handles audio focus ducking, transient pause/resume, permanent pause, becoming noisy, and logger bridge', () async {
+      final recordedLogs = <LogRecord>[];
+      AppLogger.minLevel = LogLevel.verbose;
+      AppLogger.sink = recordedLogs.add;
+
+      final service = await SystemMediaService.initialize(
+        playbackController: controller,
+      );
+      addTearDown(service.dispose);
+
+      expect(
+        recordedLogs.any(
+          (r) =>
+              r.tag == 'MediaSession' &&
+              r.message.contains('[session] Initialized MediaSession'),
+        ),
+        isTrue,
       );
 
-      if (Platform.isLinux) {
-        await mpris.initialize();
-      }
-
+      const track = Track(
+        id: 1,
+        filePath: '/music/focus.mp3',
+        title: 'Focus Track',
+        durationMs: 100000,
+        fileSize: 100,
+        modifiedAt: 0,
+      );
       controller.emitPlaybackState(
         PlaybackState(
           currentIndex: 0,
           queue: [track.toAudioSource()],
           isPlaying: true,
-          duration: const Duration(milliseconds: 200000),
+          volume: 0.8,
+          duration: track.duration,
         ),
       );
-      await Future<void>.delayed(Duration.zero);
-      if (Platform.isLinux) {
-        await mpris.flushPendingSignalsForTest();
+      await pumpEventQueue();
+
+      final cb = fakePlatform.callbacks!;
+
+      // Duck attenuates volume and restores exact original volume afterwards.
+      cb.onInterruption(
+        const MediaInterruptionEvent(
+          type: MediaInterruptionType.duck,
+          begin: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(controller.volume, closeTo(0.2, 1e-6));
+
+      cb.onInterruption(
+        const MediaInterruptionEvent(
+          type: MediaInterruptionType.duck,
+          begin: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(controller.volume, closeTo(0.8, 1e-6));
+
+      // Transient pause remembers playing state and auto-resumes.
+      cb.onInterruption(
+        const MediaInterruptionEvent(
+          type: MediaInterruptionType.pauseTransient,
+          begin: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(controller.isPlaying, isFalse);
+
+      cb.onInterruption(
+        const MediaInterruptionEvent(
+          type: MediaInterruptionType.pauseTransient,
+          begin: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(controller.isPlaying, isTrue);
+
+      // Becoming noisy respects pauseOnDeviceChange flag.
+      controller.fakePauseOnDeviceChange = false;
+      cb.onBecomingNoisy();
+      await pumpEventQueue();
+      expect(controller.isPlaying, isTrue);
+
+      controller.fakePauseOnDeviceChange = true;
+      cb.onBecomingNoisy();
+      await pumpEventQueue();
+      expect(controller.isPlaying, isFalse);
+
+      // Permanent interruption pauses and never auto-resumes.
+      await controller.play();
+      await pumpEventQueue();
+      cb.onInterruption(
+        const MediaInterruptionEvent(
+          type: MediaInterruptionType.pausePermanent,
+          begin: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(controller.isPlaying, isFalse);
+      cb.onInterruption(
+        const MediaInterruptionEvent(
+          type: MediaInterruptionType.pausePermanent,
+          begin: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(controller.isPlaying, isFalse);
+    });
+
+    test('coalesces 30 rapid skips cleanly and restores ducked gain on dispose', () async {
+      final service = await SystemMediaService.initialize(
+        playbackController: controller,
+      );
+
+      final queue = List.generate(
+        35,
+        (i) => Track(
+          id: i + 1,
+          filePath: '/music/track_$i.mp3',
+          title: 'Track $i',
+          durationMs: 120000 + i * 1000,
+          fileSize: 1000,
+          modifiedAt: 0,
+        ).toAudioSource(),
+      );
+
+      for (var i = 0; i < 30; i++) {
+        controller.emitPlaybackState(
+          PlaybackState(
+            currentIndex: i,
+            queue: queue,
+            isPlaying: true,
+            volume: 0.8,
+            duration: const Duration(minutes: 2),
+          ),
+        );
       }
+      await pumpEventQueue();
 
-      final mprisObj = TachyonMprisObject(mpris);
-      final metaResp = await mprisObj.getProperty(
-        'org.mpris.MediaPlayer2.Player',
-        'Metadata',
+      expect(fakePlatform.lastItem?.id, equals('/music/track_29.mp3'));
+      expect(fakePlatform.lastItem?.title, equals('Track 29'));
+
+      fakePlatform.callbacks!.onInterruption(
+        const MediaInterruptionEvent(
+          type: MediaInterruptionType.duck,
+          begin: true,
+        ),
       );
-      final variantDict =
-          (metaResp as DBusMethodSuccessResponse).values[0] as DBusVariant;
-      final metaDict = variantDict.value.asStringVariantDict();
-      final artUrl = metaDict['mpris:artUrl']?.asString();
+      await pumpEventQueue();
+      expect(controller.volume, closeTo(0.2, 1e-6));
 
-      expect(artUrl, isNotNull);
-      expect(artUrl, endsWith('_sq256.png'));
-      final decoded = await decodePngFile(artUrl!);
-      expect(decoded.width, equals(256));
-      expect(decoded.height, equals(256));
+      await service.dispose();
+      expect(controller.volume, closeTo(0.8, 1e-6));
+      expect(fakePlatform.disposeCount, equals(1));
+      expect(service.session.isDisposed, isTrue);
+    });
 
-      final allResp = await mprisObj.getAllProperties(
-        'org.mpris.MediaPlayer2.Player',
+    test('handles Android onTaskRemoved differently when paused vs playing', () async {
+      final bridge = WindowControlBridge(
+        attachChannelHandler: false,
+        isDesktopOverride: false,
       );
-      final allMap = (allResp as DBusGetAllPropertiesResponse).values[0]
-          .asStringVariantDict();
-      final allMeta = allMap['Metadata']!.asStringVariantDict();
-      expect(allMeta['mpris:artUrl']?.asString(), equals(artUrl));
+      final lifecycle = AppLifecycleController(
+        windowBridge: bridge,
+        playbackController: controller,
+        startTrimmerOnActive: false,
+        observeFlutterLifecycle: false,
+      );
+      addTearDown(() {
+        lifecycle.dispose();
+        bridge.dispose();
+      });
+
+      final service = await SystemMediaService.initialize(
+        playbackController: controller,
+        lifecycleController: lifecycle,
+      );
+      addTearDown(service.dispose);
+
+      const track = Track(
+        id: 20,
+        filePath: '/music/task_removed.mp3',
+        title: 'Task Track',
+        durationMs: 90000,
+        fileSize: 500,
+        modifiedAt: 0,
+      );
+
+      // Paused + task removed -> stops session & enters suspended.
+      controller.emitPlaybackState(
+        PlaybackState(
+          currentIndex: 0,
+          queue: [track.toAudioSource()],
+          isPlaying: false,
+          duration: track.duration,
+        ),
+      );
+      await pumpEventQueue();
+      fakePlatform.callbacks!.onTaskRemoved();
+      await pumpEventQueue();
+      expect(lifecycle.mode, equals(AppLifecycleMode.suspended));
+      expect(
+        fakePlatform.lastState?.processingState,
+        equals(MediaProcessingState.idle),
+      );
+
+      // Playing + task removed -> stays playing & enters background.
+      await lifecycle.enterActive();
+      await controller.play();
+      await pumpEventQueue();
+      fakePlatform.callbacks!.onTaskRemoved();
+      await pumpEventQueue();
+      expect(lifecycle.mode, equals(AppLifecycleMode.background));
+      expect(controller.isPlaying, isTrue);
+      expect(
+        fakePlatform.lastState?.processingState,
+        equals(MediaProcessingState.ready),
+      );
     });
   });
 }

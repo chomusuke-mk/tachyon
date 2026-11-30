@@ -24,8 +24,8 @@ dependencies:
   sqlite3: ^3.9.2
   miniaudio_player:
     path: ../miniaudio_player
-  audio_service: ^0.18.19
-  smtc_windows: ^1.1.0
+  media_session:
+    path: ../media_session
   dbus: ^0.8.1
   win32_registry: ^3.0.3
   ffi: ^2.2.0
@@ -40,6 +40,7 @@ dev_dependencies:
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.4
   jsonc: ^0.0.3
+  plugin_platform_interface: ^2.0.2
 
 flutter:
   uses-material-design: true
