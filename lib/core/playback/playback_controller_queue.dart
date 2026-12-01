@@ -62,18 +62,37 @@ mixin _PlaybackControllerQueueMixin on _PlaybackControllerState {
       for (final t in tracks) _canonicalPlayable(t),
     ];
     final items = [for (final t in canonicalTracks) t.toAudioSource()];
-    final int targetIdx =
-        (startIndex != null &&
-            startIndex >= 0 &&
-            startIndex < canonicalTracks.length)
-        ? startIndex
-        : 0;
-    await _ensureMetadataEnabledFor(canonicalTracks[targetIdx]);
-    await player.action.setQueue(items);
-    if (play) {
-      await player.action.play(position: startIndex, shuffled: shuffle);
-    } else if (shuffle) {
-      await player.action.setShuffle(true);
+    final bool hasExplicitStart =
+        startIndex != null &&
+        startIndex >= 0 &&
+        startIndex < canonicalTracks.length;
+    final int targetIdx = hasExplicitStart ? startIndex : 0;
+    final int pendingIdx = (play && !hasExplicitStart) ? -1 : targetIdx;
+    final int token = ++_openTracksToken;
+    _isOpeningQueueToPlay = play;
+    _awaitingSetQueueForPlay = play;
+    _pendingOpenTargetIndex = pendingIdx;
+    try {
+      if (pendingIdx >= 0) {
+        await _ensureMetadataEnabledFor(canonicalTracks[pendingIdx]);
+      }
+      await player.action.setQueue(items);
+      if (_openTracksToken == token) {
+        _awaitingSetQueueForPlay = false;
+      }
+      if (play) {
+        await player.action.play(position: startIndex, shuffled: shuffle);
+      } else if (shuffle) {
+        await player.action.setShuffle(true);
+      }
+    } finally {
+      if (_openTracksToken == token) {
+        _awaitingSetQueueForPlay = false;
+        _isOpeningQueueToPlay = false;
+        if (play) {
+          _pendingOpenTargetIndex = -1;
+        }
+      }
     }
   }
 
@@ -173,6 +192,10 @@ mixin _PlaybackControllerQueueMixin on _PlaybackControllerState {
   /// Clears every item from the playback queue.
   Future<void> clearQueue() async {
     try {
+      _openTracksToken++;
+      _awaitingSetQueueForPlay = false;
+      _isOpeningQueueToPlay = false;
+      _pendingOpenTargetIndex = -1;
       await player.action.clearQueue();
     } catch (e) {
       _log.e('Error in clearQueue', error: e);

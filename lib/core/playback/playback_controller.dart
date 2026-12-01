@@ -123,6 +123,10 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
   String? _currentlyLoggedHistoryFilePath;
   bool _historyLoggedForCurrentTrack = false;
   String? _lastActivePlayableKey;
+  int _openTracksToken = 0;
+  int _pendingOpenTargetIndex = -1;
+  bool _isOpeningQueueToPlay = false;
+  bool _awaitingSetQueueForPlay = false;
 
   _PlaybackControllerState({
     LibraryStore? store,
@@ -328,7 +332,11 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
       }),
       player.stream.currentIndex.listen((idx) {
         if (_isDisposed) return;
-        final nextIdx = idx ?? 0;
+        if (!_awaitingSetQueueForPlay && idx != null && idx >= 0) {
+          _pendingOpenTargetIndex = -1;
+          _isOpeningQueueToPlay = false;
+        }
+        final nextIdx = _resolveEngineIndex(idx, player.state.queue.length);
         if (_state.currentIndex == nextIdx &&
             player.state.currentItem?.data?.filePath ==
                 _lastActivePlayableKey) {
@@ -366,12 +374,24 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
       }),
       player.stream.queue.listen((q) {
         if (_isDisposed) return;
+        if (q.isEmpty) {
+          _pendingOpenTargetIndex = -1;
+        }
+        final prevIdx = _state.currentIndex;
+        final nextIdx = _resolveEngineIndex(
+          player.state.currentIndex,
+          q.length,
+        );
         _state = _state.copyWith(
           queue: q,
-          currentIndex: player.state.currentIndex ?? 0,
+          currentIndex: nextIdx,
         );
         _syncQueueReplayGainFromStore();
-        _emitScoped([_queueNotifier, _transportNotifier]);
+        _emitScoped([
+          if (nextIdx != prevIdx) _trackNotifier,
+          _queueNotifier,
+          _transportNotifier,
+        ]);
       }),
       player.stream.isShuffled.listen((shuffled) {
         if (_isDisposed || _state.isShuffled == shuffled) return;
@@ -672,8 +692,10 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
     }
 
     final rawIdx = p.state.currentIndex ?? _state.currentIndex;
-    final activeIdx =
-        (rawIdx >= 0 && rawIdx < currentQueue.length) ? rawIdx : 0;
+    final activeIdx = _resolveEngineIndex(rawIdx, currentQueue.length);
+    if (activeIdx < 0 || activeIdx >= currentQueue.length) {
+      return;
+    }
     final nextIdx =
         currentQueue.length > 1 ? (activeIdx + 1) % currentQueue.length : -1;
 
@@ -821,13 +843,41 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
     }
   }
 
+  /// Resolves [engineIndex] against [queueLength] without falling back to
+  /// index `0` while a queue transition is still opening in the player engine.
+  int _resolveEngineIndex(int? engineIndex, int queueLength) {
+    if (!_awaitingSetQueueForPlay &&
+        engineIndex != null &&
+        engineIndex >= 0 &&
+        engineIndex < queueLength) {
+      return engineIndex;
+    }
+    if (_pendingOpenTargetIndex >= 0 && _pendingOpenTargetIndex < queueLength) {
+      return _pendingOpenTargetIndex;
+    }
+    if (_isOpeningQueueToPlay) {
+      return -1;
+    }
+    return queueLength == 0 ? 0 : -1;
+  }
+
   void _onTrackContextUpdated(
     ma.MiniaudioPlayer<AudioPlayable> player,
     AudioPlayable? playable,
   ) {
     final oldState = _state;
     final engState = player.state;
-    final resolved = playable != null ? _canonicalPlayable(playable) : null;
+    final resolvedIndex = _resolveEngineIndex(
+      engState.currentIndex,
+      engState.queue.length,
+    );
+    final resolvedPlayable =
+        playable ??
+        ((resolvedIndex >= 0 && resolvedIndex < engState.queue.length)
+            ? engState.queue[resolvedIndex].data
+            : null);
+    final resolved =
+        resolvedPlayable != null ? _canonicalPlayable(resolvedPlayable) : null;
     if (resolved is Track) {
       _lastCanonicalCurrentTrack = resolved;
     } else {
@@ -841,14 +891,14 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
       _audioInfoNotifier.value = null;
       _syncMetadataEnabled();
       _log.d(
-        'Active track changed: idx=${engState.currentIndex ?? 0} '
+        'Active track changed: idx=$resolvedIndex '
         'title="${resolved?.title}" path=$playableKey '
         'durationMs=${engState.duration?.inMilliseconds ?? 0}',
       );
     }
 
     _state = _state.copyWith(
-      currentIndex: engState.currentIndex ?? 0,
+      currentIndex: resolvedIndex,
       queue: engState.queue,
       duration: engState.duration ?? Duration.zero,
       isCompleted:
@@ -868,7 +918,10 @@ abstract class _PlaybackControllerState extends ChangeNotifier {
   }) {
     final engState = eng.state;
     _state = PlaybackState(
-      currentIndex: engState.currentIndex ?? 0,
+      currentIndex: _resolveEngineIndex(
+        engState.currentIndex,
+        engState.queue.length,
+      ),
       queue: engState.queue,
       isPlaying: engState.isPlaying,
       isBuffering: engState.isBuffering,
@@ -1139,7 +1192,9 @@ class PlaybackController extends _PlaybackControllerState
 
   /// Currently loaded queue entry in the player engine, if any.
   ma.AudioSource<AudioPlayable>? get currentEntry =>
-      _player != null ? _player!.state.currentItem : _state.currentEntry;
+      (_player != null && !_awaitingSetQueueForPlay)
+          ? _player!.state.currentItem
+          : _state.currentEntry;
 
   /// Currently playing or queued [AudioPlayable], resolved canonically.
   AudioPlayable? get currentPlayable {

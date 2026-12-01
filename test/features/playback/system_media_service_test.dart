@@ -318,6 +318,54 @@ void main() {
       expect(cfg.androidAutoResizeArtworkPx, equals(512));
       expect(cfg.maxNotificationActions, equals(5));
       expect(
+        cfg.notificationActions,
+        equals(SystemMediaService.defaultNotificationActions),
+      );
+      expect(
+        cfg.notificationActions,
+        equals(const <MediaAction>[
+          MediaAction.toggleLike,
+          MediaAction.skipToPrevious,
+          MediaAction.play,
+          MediaAction.pause,
+          MediaAction.skipToNext,
+          MediaAction.setRepeatMode,
+        ]),
+      );
+      final resolvedDefaultButtons = MediaNotificationActionResolver.resolve(
+        state: const MediaPlaybackState(
+          playing: true,
+          processingState: MediaProcessingState.ready,
+          canGoPrevious: true,
+          canGoNext: true,
+          enabledActions: <MediaAction>{
+            MediaAction.play,
+            MediaAction.pause,
+            MediaAction.stop,
+            MediaAction.seek,
+            MediaAction.skipToNext,
+            MediaAction.skipToPrevious,
+            MediaAction.toggleLike,
+            MediaAction.setRepeatMode,
+            MediaAction.setShuffle,
+            MediaAction.setSpeed,
+          },
+        ),
+        configuredOrder: cfg.notificationActions,
+        maxSlots: cfg.maxNotificationActions,
+      );
+      expect(
+        resolvedDefaultButtons.primary,
+        equals(const <MediaAction>[
+          MediaAction.toggleLike,
+          MediaAction.skipToPrevious,
+          MediaAction.pause,
+          MediaAction.skipToNext,
+          MediaAction.setRepeatMode,
+        ]),
+      );
+      expect(resolvedDefaultButtons.overflow, isEmpty);
+      expect(
         cfg.linuxMprisBusName,
         equals('org.mpris.MediaPlayer2.dev.chomusuke.tachyon'),
       );

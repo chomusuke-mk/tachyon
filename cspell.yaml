@@ -264,6 +264,7 @@ words:
   - libxext
   - libxfixes
   - lida
+  - listenables
   - livestreams
   - LLDB
   - lldbinit

@@ -20,8 +20,18 @@ import 'package:tachyon/features/playlists/presentation/controllers/playlists_co
 class SystemMediaService {
   static const _log = ScopedLogger('SystemMedia');
 
-  /// Default notification button priority order when no custom order is given.
+  /// Default seek jump duration used for seek forward/backward OS controls.
   static const Duration defaultSeekJumpDuration = Duration(seconds: 10);
+
+  /// Default notification button layout: `[like, prev, pause/play, next, loop]`.
+  static const List<MediaAction> defaultNotificationActions = <MediaAction>[
+    MediaAction.toggleLike,
+    MediaAction.skipToPrevious,
+    MediaAction.play,
+    MediaAction.pause,
+    MediaAction.skipToNext,
+    MediaAction.setRepeatMode,
+  ];
 
   final PlaybackController _playbackController;
   final AppLifecycleController? _lifecycleController;
@@ -174,7 +184,7 @@ class SystemMediaService {
       androidNotificationIcon: 'drawable/ic_notification',
       androidStopForegroundOnPause: false,
       androidAutoResizeArtworkPx: 512,
-      notificationActions: notificationActions,
+      notificationActions: notificationActions ?? defaultNotificationActions,
       maxNotificationActions: maxNotificationActions,
       linuxMprisBusName: 'org.mpris.MediaPlayer2.dev.chomusuke.tachyon',
       linuxDesktopEntry: 'tachyon',
